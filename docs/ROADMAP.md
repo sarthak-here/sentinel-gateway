@@ -6,10 +6,10 @@ Built during days 1-10 of a 30-day build. Every day ends with a push.
 
 _Learn: Event loop, StreamReader/StreamWriter, drain() backpressure, graceful shutdown_
 
-- [ ] `chore: scaffold project with uv, ruff, mypy and pytest`
-- [ ] `feat(core): asyncio TCP server with uvloop and graceful shutdown`
-- [ ] `feat(proxy): bidirectional byte piping to a single upstream`
-- [ ] `ci: add GitHub Actions lint and test workflow`
+- [x] `chore: scaffold project with uv, ruff, mypy and pytest`
+- [x] `feat(core): asyncio TCP server with uvloop and graceful shutdown`
+- [x] `feat(proxy): bidirectional byte piping to a single upstream`
+- [x] `ci: add GitHub Actions lint and test workflow`
 
 ## Day 2: HTTP/1.1 reverse proxy
 
