@@ -44,6 +44,22 @@
 | API security | JWT/JWKS, API keys, mTLS, CORS, rate limiting, smuggling + slowloris defence, WAF |
 | Proxy fundamentals | Reverse proxy, hop-by-hop headers, X-Forwarded-*, pooling, L4 vs L7, LB algorithms |
 
+## Quick start
+
+Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv sync
+# forward :8080 to a service on :9000
+uv run sentinel --listen 127.0.0.1:8080 --upstream 127.0.0.1:9000
+
+# checks
+uv run ruff check && uv run mypy && uv run pytest
+```
+
+Current stage: a layer-4 (TCP) proxy with backpressure, half-close forwarding, idle
+timeouts and graceful shutdown. HTTP awareness lands next (see the roadmap).
+
 ## Tech stack
 
 | Area | Choice |
@@ -67,7 +83,7 @@
 
 ## Feature checklist
 
-- [ ] **Scaffold + raw asyncio TCP proxy**
+- [x] **Scaffold + raw asyncio TCP proxy**
 - [ ] **HTTP/1.1 reverse proxy**
 - [ ] **Routing + header hygiene + hot reload**
 - [ ] **Connection pool + load balancing + health checks**

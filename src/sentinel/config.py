@@ -1,0 +1,28 @@
+"""Runtime settings."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 8080
+    upstream_host: str = "127.0.0.1"
+    upstream_port: int = 9000
+    connect_timeout: float = 5.0
+    idle_timeout: float = 60.0
+    shutdown_grace: float = 10.0
+    buffer_size: int = 64 * 1024
+
+
+def parse_address(value: str) -> tuple[str, int]:
+    """Parse ``host:port`` (or ``[v6]:port``) into a tuple."""
+    host, sep, port = value.rpartition(":")
+    if not sep or not host or not port.isdigit():
+        raise ValueError(f"expected HOST:PORT, got {value!r}")
+    number = int(port)
+    if not 0 <= number <= 65535:
+        raise ValueError(f"port out of range: {number}")
+    return host.strip("[]"), number
