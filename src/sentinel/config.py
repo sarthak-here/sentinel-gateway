@@ -15,6 +15,9 @@ class Settings:
     idle_timeout: float = 60.0
     shutdown_grace: float = 10.0
     buffer_size: int = 64 * 1024
+    # HTTP
+    max_header_bytes: int = 16 * 1024
+    max_body_bytes: int = 10 * 1024 * 1024
 
 
 def parse_address(value: str) -> tuple[str, int]:

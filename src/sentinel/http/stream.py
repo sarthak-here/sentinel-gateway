@@ -1,0 +1,90 @@
+"""Drive an h11 connection over asyncio streams.
+
+h11 is "sans-IO": it never touches sockets, it only turns bytes into events
+and events into bytes. This adapter supplies the I/O.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import h11
+
+DEFAULT_READ_SIZE = 64 * 1024
+DEFAULT_MAX_HEADER_BYTES = 16 * 1024
+
+_HeadEvent = h11.Request | h11.Response | h11.InformationalResponse
+
+
+class HeadersTooLargeError(h11.RemoteProtocolError):
+    def __init__(self, size: int, limit: int) -> None:
+        super().__init__(f"header block of ~{size} bytes exceeds {limit}", 431)
+
+
+def header_block_size(event: _HeadEvent) -> int:
+    """Approximate on-the-wire size of a request/response head."""
+    if isinstance(event, h11.Request):
+        start = len(event.method) + len(event.target) + 11  # "M T HTTP/1.1\r\n"
+    else:
+        start = len(event.reason) + 15  # "HTTP/1.1 200 R\r\n"
+    return start + sum(len(n) + len(v) + 4 for n, v in event.headers) + 2
+
+
+class H11Stream:
+    def __init__(
+        self,
+        conn: h11.Connection,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        read_size: int = DEFAULT_READ_SIZE,
+        max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
+    ) -> None:
+        self.conn = conn
+        self._reader = reader
+        self._writer = writer
+        self._read_size = read_size
+        self._max_header_bytes = max_header_bytes
+
+    async def next_event(self, read_timeout: float | None) -> h11.Event:
+        """Return the next h11 event, reading from the socket as needed.
+
+        ``read_timeout`` bounds each socket read (not the whole call), so a
+        peer that keeps sending data slowly but steadily is not cut off.
+        Raises ``h11.RemoteProtocolError`` on malformed input (including
+        oversized headers, status hint 431) and ``TimeoutError`` if the peer
+        goes quiet.
+
+        Header size is checked twice: h11's ``max_incomplete_event_size``
+        stops a head that trickles in without ever completing, but a complete
+        oversized head arriving in a single read slips past it, so the parsed
+        head is measured too.
+        """
+        while True:
+            event = self.conn.next_event()
+            if event is h11.NEED_DATA:
+                data = await asyncio.wait_for(self._reader.read(self._read_size), read_timeout)
+                self.conn.receive_data(data)  # b"" signals EOF to h11
+                continue
+            if event is h11.PAUSED:
+                # The peer pipelined another request; the caller must finish this
+                # cycle and call start_next_cycle() before reading more.
+                raise RuntimeError("next_event() called while h11 is paused")
+            assert isinstance(event, h11.Event)
+            if isinstance(event, _HeadEvent):
+                size = header_block_size(event)
+                if size > self._max_header_bytes:
+                    raise HeadersTooLargeError(size, self._max_header_bytes)
+            return event
+
+    async def send(self, *events: h11.Event) -> None:
+        """Serialize events, write them, and wait for the socket buffer to drain."""
+        for event in events:
+            data = self.conn.send(event)
+            if data:
+                self._writer.write(data)
+        await self._writer.drain()
+
+    def reusable(self) -> bool:
+        """True when both sides finished the message cycle cleanly (keep-alive possible)."""
+        return self.conn.our_state is h11.DONE and self.conn.their_state is h11.DONE
