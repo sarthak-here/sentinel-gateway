@@ -50,15 +50,21 @@ Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
-# forward :8080 to a service on :9000
+# HTTP reverse proxy (default): forward :8080 to a service on :9000
 uv run sentinel --listen 127.0.0.1:8080 --upstream 127.0.0.1:9000
+
+# raw TCP (layer 4) mode
+uv run sentinel --mode tcp --listen 127.0.0.1:8080 --upstream 127.0.0.1:9000
 
 # checks
 uv run ruff check && uv run mypy && uv run pytest
 ```
 
-Current stage: a layer-4 (TCP) proxy with backpressure, half-close forwarding, idle
-timeouts and graceful shutdown. HTTP awareness lands next (see the roadmap).
+Current stage: an HTTP/1.1 reverse proxy on h11. It streams bodies both ways
+without buffering, keeps client connections alive, handles chunked encoding and
+`Expect: 100-continue`, enforces header (431) and body (413) limits, and maps
+upstream failures to 502/504. Routing, pooling and load balancing come next
+(see the roadmap).
 
 ## Tech stack
 
@@ -84,7 +90,7 @@ timeouts and graceful shutdown. HTTP awareness lands next (see the roadmap).
 ## Feature checklist
 
 - [x] **Scaffold + raw asyncio TCP proxy**
-- [ ] **HTTP/1.1 reverse proxy**
+- [x] **HTTP/1.1 reverse proxy**
 - [ ] **Routing + header hygiene + hot reload**
 - [ ] **Connection pool + load balancing + health checks**
 - [ ] **Resilience patterns**

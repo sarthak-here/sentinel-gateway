@@ -15,10 +15,10 @@ _Learn: Event loop, StreamReader/StreamWriter, drain() backpressure, graceful sh
 
 _Learn: HTTP message framing, keep-alive, chunked encoding, streaming bodies_
 
-- [ ] `feat(http): parse requests with h11 and enforce header/body size limits`
-- [ ] `feat(proxy): forward requests and stream responses without buffering`
-- [ ] `feat(http): keep-alive and chunked transfer handling`
-- [ ] `test: integration tests against a fake upstream`
+- [x] `feat(http): parse requests with h11 and enforce header/body size limits`
+- [x] `feat(proxy): forward requests and stream responses without buffering`
+- [x] `feat(http): keep-alive and chunked transfer handling`
+- [x] `test: integration tests against a fake upstream`
 
 ## Day 3: Routing + header hygiene + hot reload
 
