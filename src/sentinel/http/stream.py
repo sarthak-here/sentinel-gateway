@@ -7,6 +7,7 @@ and events into bytes. This adapter supplies the I/O.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import h11
 
@@ -88,3 +89,24 @@ class H11Stream:
     def reusable(self) -> bool:
         """True when both sides finished the message cycle cleanly (keep-alive possible)."""
         return self.conn.our_state is h11.DONE and self.conn.their_state is h11.DONE
+
+    async def lingering_close(self, linger: float = 2.0, max_bytes: int = 1024 * 1024) -> None:
+        """Half-close, then discard what the peer is still sending, before closing.
+
+        If we close a socket while unread request bytes sit in its receive
+        buffer, the kernel answers with a TCP RST and the peer may lose the
+        error response we just wrote (e.g. a 413 sent mid-upload). Reading and
+        discarding for a bounded time/size lets the response arrive first;
+        nginx calls this "lingering close".
+        """
+        if self._writer.can_write_eof():
+            with contextlib.suppress(OSError):
+                self._writer.write_eof()
+        discarded = 0
+        with contextlib.suppress(TimeoutError, OSError):
+            async with asyncio.timeout(linger):
+                while discarded < max_bytes:
+                    data = await self._reader.read(self._read_size)
+                    if not data:
+                        return
+                    discarded += len(data)

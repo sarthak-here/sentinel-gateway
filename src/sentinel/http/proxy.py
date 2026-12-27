@@ -201,3 +201,6 @@ class HttpProxy:
                 h11.Data(data=body),
                 h11.EndOfMessage(),
             )
+        if client.conn.their_state not in (h11.DONE, h11.CLOSED, h11.MUST_CLOSE):
+            # The client may still be sending a body we will never read.
+            await client.lingering_close()
