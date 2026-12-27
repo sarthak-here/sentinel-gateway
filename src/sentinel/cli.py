@@ -7,8 +7,9 @@ import logging
 
 from sentinel import runtime
 from sentinel.config import Settings, parse_address
+from sentinel.http.proxy import HttpProxy
 from sentinel.proxy import TcpProxy
-from sentinel.server import Server
+from sentinel.server import Handler, Server
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -16,9 +17,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sentinel", description=__doc__)
     p.add_argument("--listen", default=f"{d.listen_host}:{d.listen_port}", help="HOST:PORT")
     p.add_argument("--upstream", default=f"{d.upstream_host}:{d.upstream_port}", help="HOST:PORT")
+    p.add_argument("--mode", choices=["http", "tcp"], default=d.mode, help="L7 HTTP or L4 TCP")
     p.add_argument("--connect-timeout", type=float, default=d.connect_timeout)
     p.add_argument("--idle-timeout", type=float, default=d.idle_timeout)
     p.add_argument("--shutdown-grace", type=float, default=d.shutdown_grace)
+    p.add_argument("--upstream-timeout", type=float, default=d.upstream_timeout)
+    p.add_argument("--max-body-bytes", type=int, default=d.max_body_bytes)
     p.add_argument("--log-level", default="INFO")
     return p
 
@@ -34,12 +38,16 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         connect_timeout=args.connect_timeout,
         idle_timeout=args.idle_timeout,
         shutdown_grace=args.shutdown_grace,
+        mode=args.mode,
+        upstream_timeout=args.upstream_timeout,
+        max_body_bytes=args.max_body_bytes,
     )
 
 
 async def serve(settings: Settings) -> None:
+    handler: Handler = HttpProxy(settings) if settings.mode == "http" else TcpProxy(settings)
     server = Server(
-        TcpProxy(settings),
+        handler,
         settings.listen_host,
         settings.listen_port,
         shutdown_grace=settings.shutdown_grace,
