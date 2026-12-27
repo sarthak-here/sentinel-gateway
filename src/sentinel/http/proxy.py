@@ -30,7 +30,9 @@ class HttpProxy:
     """Connection handler that reverse-proxies HTTP/1.1 requests to one upstream.
 
     Bodies are streamed chunk by chunk in both directions, so memory use per
-    request stays bounded no matter how large the body is.
+    request stays bounded no matter how large the body is. Client connections
+    are kept alive across requests whenever both sides finished cleanly.
+    (Upstream connections are opened per request for now; pooling comes later.)
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -44,15 +46,20 @@ class HttpProxy:
             writer,
             max_header_bytes=s.max_header_bytes,
         )
-        try:
-            event = await client.next_event(s.idle_timeout)
-        except TimeoutError:
-            return
-        except h11.RemoteProtocolError as exc:
-            await self._reject(client, exc.error_status_hint, str(exc))
-            return
-        if isinstance(event, h11.Request):
-            await self._exchange(client, event)
+        while True:
+            try:
+                # Between requests the client may sit idle up to keepalive_timeout.
+                event = await client.next_event(s.keepalive_timeout)
+            except TimeoutError:
+                return
+            except h11.RemoteProtocolError as exc:
+                await self._reject(client, exc.error_status_hint, str(exc))
+                return
+            if not isinstance(event, h11.Request):
+                return  # ConnectionClosed: client went away cleanly
+            if not await self._exchange(client, event) or not client.reusable():
+                return  # error, "Connection: close", or HTTP/1.0 without keep-alive
+            client.conn.start_next_cycle()
 
     async def _exchange(self, client: H11Stream, request: h11.Request) -> bool:
         """Proxy one request/response. Returns True if it completed cleanly."""
@@ -62,6 +69,11 @@ class HttpProxy:
         except BodyTooLargeError as exc:
             await self._reject(client, exc.status_code, str(exc))
             return False
+
+        if client.conn.they_are_waiting_for_100_continue:
+            # The client holds its body until we say go. We have already accepted
+            # the head (size limits passed), so tell it to send the body.
+            await client.send(h11.InformationalResponse(status_code=100, headers=[]))
 
         try:
             async with asyncio.timeout(s.connect_timeout):
@@ -166,7 +178,8 @@ class HttpProxy:
             raise _RejectError(502, f"bad upstream response: {exc!r}") from None
 
     def _request_headers(self, request: h11.Request) -> Headers:
-        headers: Headers = list(request.headers)
+        # Expect: 100-continue was answered by us; don't make the upstream wait for it.
+        headers: Headers = [(n, v) for n, v in request.headers if n != b"expect"]
         if not any(name == b"host" for name, _ in headers):  # HTTP/1.0 clients may omit it
             headers.append((b"host", f"{self._s.upstream_host}:{self._s.upstream_port}".encode()))
         return headers
