@@ -41,6 +41,8 @@ async def summarize(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) 
         h11.Data(data=payload),
         h11.EndOfMessage(),
     )
+    if stream.conn.their_state is not h11.DONE:
+        await stream.lingering_close()  # same as the proxy: avoid an RST eating the reply
 
 
 async def raw_request(port: int, data: bytes) -> bytes:
