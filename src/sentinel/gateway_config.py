@@ -30,7 +30,7 @@ import yaml
 
 from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
-from sentinel.routing import PoolSettings, Route, Router, Target, Upstream
+from sentinel.routing import HealthSettings, PoolSettings, Route, Router, Target, Upstream
 
 log = logging.getLogger(__name__)
 
@@ -160,7 +160,7 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
     if not isinstance(name, str) or not name:
         raise ConfigError(f"{where}: name must be a non-empty string")
     spec = _mapping(spec, where)
-    _no_unknown_keys(spec, {"targets", "pool", "balancer", "hash_key"}, where)
+    _no_unknown_keys(spec, {"targets", "pool", "balancer", "hash_key", "health_check"}, where)
     raw_targets = spec.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
         raise ConfigError(f"{where}.targets: must be a non-empty list of HOST:PORT")
@@ -187,7 +187,28 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
         pool=_parse_pool(spec.get("pool"), f"{where}.pool"),
         balancer=balancer,
         hash_key=hash_key,
+        health=_parse_health(spec, f"{where}.health_check"),
     )
+
+
+def _parse_health(upstream_spec: dict[Any, Any], where: str) -> HealthSettings | None:
+    if "health_check" not in upstream_spec:
+        return None
+    raw = upstream_spec["health_check"]
+    spec = _mapping({} if raw is None else raw, where)  # "health_check:" alone = defaults
+    _no_unknown_keys(spec, set(HealthSettings.__dataclass_fields__), where)
+    values: dict[str, Any] = {}
+    if "path" in spec:
+        if not isinstance(spec["path"], str) or not spec["path"].startswith("/"):
+            raise ConfigError(f"{where}.path: must start with '/'")
+        values["path"] = spec["path"]
+    for key in ("interval", "timeout"):
+        if key in spec:
+            values[key] = _number(spec[key], f"{where}.{key}", integer=False, minimum=0.01)
+    for key in ("healthy_threshold", "unhealthy_threshold"):
+        if key in spec:
+            values[key] = _number(spec[key], f"{where}.{key}", integer=True, minimum=1)
+    return HealthSettings(**values)
 
 
 def _parse_pool(raw: Any, where: str) -> PoolSettings:

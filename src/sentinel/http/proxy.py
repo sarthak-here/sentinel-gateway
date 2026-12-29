@@ -150,7 +150,7 @@ class HttpProxy:
         )
         state = self._registry.pick(route.upstream, key)
         if state is None:
-            await self._reject(client, 503, f"no available target for {route.upstream!r}")
+            await self._reject(client, 503, f"no healthy target for {route.upstream!r}")
             return None
         outgoing = h11.Request(
             method=request.method,

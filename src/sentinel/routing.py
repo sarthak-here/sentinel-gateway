@@ -33,12 +33,22 @@ class PoolSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class HealthSettings:
+    path: str = "/healthz"
+    interval: float = 5.0  # seconds between probes
+    timeout: float = 1.0  # per probe
+    healthy_threshold: int = 2  # consecutive passes to re-admit
+    unhealthy_threshold: int = 3  # consecutive failures to eject
+
+
+@dataclass(frozen=True, slots=True)
 class Upstream:
     name: str
     targets: tuple[Target, ...]
     pool: PoolSettings = PoolSettings()
     balancer: str = "round_robin"  # round_robin | least_connections | consistent_hash
     hash_key: str = "client_ip"  # consistent_hash only: client_ip | path | header:<Name>
+    health: HealthSettings | None = None  # None: no active checks, always eligible
 
 
 @dataclass(frozen=True, slots=True)

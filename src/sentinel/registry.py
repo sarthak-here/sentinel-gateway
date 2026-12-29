@@ -16,8 +16,9 @@ from dataclasses import dataclass
 from sentinel.balancer import Balancer, make_balancer
 from sentinel.config import Settings
 from sentinel.gateway_config import GatewayConfig
+from sentinel.health import probe
 from sentinel.pool import ConnectionPool
-from sentinel.routing import Target, Upstream
+from sentinel.routing import HealthSettings, Target, Upstream
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,27 @@ class TargetState:
     # Counted from the moment a target is picked (not when a pooled connection is
     # acquired), so a burst of simultaneous picks already sees each other.
     in_flight: int = 0
+    healthy: bool = True  # optimistic until active checks say otherwise
+    _passes: int = 0
+    _failures: int = 0
+
+    def record(self, ok: bool, settings: HealthSettings) -> bool:
+        """Count a probe result; return True if the target changed state.
+
+        Thresholds avoid flapping: one slow probe does not eject a target, and
+        one lucky probe does not re-admit a broken one.
+        """
+        if ok:
+            self._passes, self._failures = self._passes + 1, 0
+            if not self.healthy and self._passes >= settings.healthy_threshold:
+                self.healthy = True
+                return True
+        else:
+            self._passes, self._failures = 0, self._failures + 1
+            if self.healthy and self._failures >= settings.unhealthy_threshold:
+                self.healthy = False
+                return True
+        return False
 
     @contextmanager
     def track(self) -> Iterator[None]:
@@ -54,6 +76,7 @@ class UpstreamRegistry:
         self._states: dict[StateKey, TargetState] = {}
         self._upstreams: dict[str, _UpstreamRuntime] = {}
         self._closing: set[asyncio.Task[None]] = set()
+        self._checks: dict[StateKey, asyncio.Task[None]] = {}
 
     def sync(self, config: GatewayConfig) -> None:
         wanted = {
@@ -77,6 +100,7 @@ class UpstreamRegistry:
                         max_header_bytes=self._s.max_header_bytes,
                     ),
                 )
+        self._restart_health_checks(config)
         previous = self._upstreams
         self._upstreams = {}
         for name, upstream in config.upstreams.items():
@@ -93,16 +117,49 @@ class UpstreamRegistry:
         runtime = self._upstreams.get(upstream)
         if runtime is None:  # removed by a reload after the request took its snapshot
             return None
-        return runtime.balancer.pick(runtime.states, key)
+        healthy = [s for s in runtime.states if s.healthy]
+        if not healthy:
+            return None
+        return runtime.balancer.pick(healthy, key)
 
     def state(self, upstream: str, target: Target) -> TargetState:
         return self._states[(upstream, target)]
 
     async def aclose(self) -> None:
+        checks = list(self._checks.values())
+        self._checks.clear()
+        for task in checks:
+            task.cancel()
+        await asyncio.gather(*checks, return_exceptions=True)
         states = list(self._states.values())
         self._states.clear()
         self._upstreams.clear()
         await asyncio.gather(*(s.pool.aclose() for s in states), *self._closing)
+
+    def _restart_health_checks(self, config: GatewayConfig) -> None:
+        for task in self._checks.values():
+            task.cancel()
+        self._checks.clear()
+        loop = asyncio.get_running_loop()
+        for name, upstream in config.upstreams.items():
+            for target in upstream.targets:
+                state = self._states[(name, target)]
+                if upstream.health is None:
+                    state.healthy = True  # checks removed: nothing says it is down
+                    continue
+                self._checks[(name, target)] = loop.create_task(
+                    self._check_loop(name, state, upstream.health)
+                )
+
+    @staticmethod
+    async def _check_loop(name: str, state: TargetState, settings: HealthSettings) -> None:
+        while True:
+            ok = await probe(state.target, settings)
+            if state.record(ok, settings):
+                level = logging.INFO if state.healthy else logging.WARNING
+                status = "healthy, back in rotation" if state.healthy else "unhealthy, ejected"
+                log.log(level, "upstream %s target %s is %s", name, state.target, status)
+            await asyncio.sleep(settings.interval)
 
     def _close_later(self, state: TargetState) -> None:
         log.info("closing pool for removed or changed target %s", state.target)
