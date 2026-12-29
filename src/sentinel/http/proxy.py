@@ -11,13 +11,12 @@ import h11
 
 from sentinel.config import Settings
 from sentinel.gateway_config import ConfigHolder, GatewayConfig
+from sentinel.http.headers import client_response_headers, upstream_request_headers
 from sentinel.http.limits import BodyCounter, BodyTooLargeError, check_declared_length
 from sentinel.http.stream import H11Stream
-from sentinel.routing import BadTargetError, Target, normalize_host, request_path
+from sentinel.routing import BadTargetError, normalize_host, request_path
 
 log = logging.getLogger(__name__)
-
-Headers = list[tuple[bytes, bytes]]
 
 
 class _RejectError(Exception):
@@ -45,6 +44,8 @@ class HttpProxy:
 
     async def __call__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         s = self._s
+        peer = writer.get_extra_info("peername")
+        client_ip = str(peer[0]) if peer else "unknown"
         client = H11Stream(
             h11.Connection(h11.SERVER, max_incomplete_event_size=s.max_header_bytes),
             reader,
@@ -62,11 +63,11 @@ class HttpProxy:
                 return
             if not isinstance(event, h11.Request):
                 return  # ConnectionClosed: client went away cleanly
-            if not await self._exchange(client, event) or not client.reusable():
+            if not await self._exchange(client, event, client_ip) or not client.reusable():
                 return  # error, "Connection: close", or HTTP/1.0 without keep-alive
             client.conn.start_next_cycle()
 
-    async def _exchange(self, client: H11Stream, request: h11.Request) -> bool:
+    async def _exchange(self, client: H11Stream, request: h11.Request, client_ip: str) -> bool:
         """Proxy one request/response. Returns True if it completed cleanly."""
         s = self._s
         try:
@@ -86,11 +87,16 @@ class HttpProxy:
             await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
             return False
         target = config.upstreams[route.upstream].targets[0]  # load balancing comes later
-        request = h11.Request(
+        outgoing = h11.Request(
             method=request.method,
             target=route.rewrite(request.target),
-            headers=request.headers,
-            http_version=request.http_version,
+            headers=upstream_request_headers(
+                request.headers,
+                client_ip=client_ip,
+                proto="http",
+                upstream_authority=target.authority,
+                trust_forwarded=s.trust_forwarded,
+            ),
         )
 
         if client.conn.they_are_waiting_for_100_continue:
@@ -110,17 +116,15 @@ class HttpProxy:
             h11.Connection(h11.CLIENT), up_reader, up_writer, max_header_bytes=s.max_header_bytes
         )
         try:
-            return await self._forward(client, upstream, request, target)
+            return await self._forward(client, upstream, outgoing)
         finally:
             up_writer.close()
             with contextlib.suppress(OSError, asyncio.CancelledError):
                 await up_writer.wait_closed()
 
-    async def _forward(
-        self, client: H11Stream, upstream: H11Stream, request: h11.Request, target: Target
-    ) -> bool:
+    async def _forward(self, client: H11Stream, upstream: H11Stream, outgoing: h11.Request) -> bool:
         try:
-            await self._send_request(client, upstream, request, target)
+            await self._send_request(client, upstream, outgoing)
             response = await self._read_response_head(upstream)
         except _RejectError as exc:
             log.warning("rejecting: %s", exc)
@@ -129,25 +133,19 @@ class HttpProxy:
         await client.send(
             h11.Response(
                 status_code=response.status_code,
-                headers=list(response.headers),
+                headers=client_response_headers(response.headers),
                 reason=response.reason,
             )
         )
         return await self._stream_response(client, upstream)
 
     async def _send_request(
-        self, client: H11Stream, upstream: H11Stream, request: h11.Request, target: Target
+        self, client: H11Stream, upstream: H11Stream, outgoing: h11.Request
     ) -> None:
         """Send the request head, then stream the body chunk by chunk."""
         s = self._s
         try:
-            await upstream.send(
-                h11.Request(
-                    method=request.method,
-                    target=request.target,
-                    headers=self._request_headers(request, target),
-                )
-            )
+            await upstream.send(outgoing)
             counter = BodyCounter(s.max_body_bytes)
             while True:
                 event = await client.next_event(s.idle_timeout)
@@ -199,13 +197,6 @@ class HttpProxy:
             raise _RejectError(504, "upstream response timeout") from None
         except (h11.RemoteProtocolError, OSError) as exc:
             raise _RejectError(502, f"bad upstream response: {exc!r}") from None
-
-    def _request_headers(self, request: h11.Request, target: Target) -> Headers:
-        # Expect: 100-continue was answered by us; don't make the upstream wait for it.
-        headers: Headers = [(n, v) for n, v in request.headers if n != b"expect"]
-        if not any(name == b"host" for name, _ in headers):  # HTTP/1.0 clients may omit it
-            headers.append((b"host", target.authority.encode()))
-        return headers
 
     async def _reject(self, client: H11Stream, status: int, detail: str) -> None:
         """Send a short error response with Connection: close, if still possible."""

@@ -28,6 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shutdown-grace", type=float, default=d.shutdown_grace)
     p.add_argument("--upstream-timeout", type=float, default=d.upstream_timeout)
     p.add_argument("--max-body-bytes", type=int, default=d.max_body_bytes)
+    p.add_argument(
+        "--trust-forwarded",
+        action="store_true",
+        help="keep incoming X-Forwarded-* (only if all clients are trusted proxies)",
+    )
     p.add_argument("--log-level", default="INFO")
     return p
 
@@ -46,6 +51,7 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         mode=args.mode,
         upstream_timeout=args.upstream_timeout,
         max_body_bytes=args.max_body_bytes,
+        trust_forwarded=args.trust_forwarded,
     )
 
 

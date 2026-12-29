@@ -21,6 +21,9 @@ class Settings:
     keepalive_timeout: float = 15.0  # idle time allowed between requests on a connection
     max_header_bytes: int = 16 * 1024
     max_body_bytes: int = 10 * 1024 * 1024
+    # Only enable when every client is a trusted proxy (e.g. behind a cloud LB);
+    # otherwise clients can forge X-Forwarded-For.
+    trust_forwarded: bool = False
 
 
 def parse_address(value: str) -> tuple[str, int]:
