@@ -47,6 +47,16 @@ def _has_body(request: h11.Request) -> bool:
     return False
 
 
+def _hash_key(spec: str, request: h11.Request, client_ip: str, path: str) -> bytes | None:
+    """The value consistent hashing keys on. None (header missing) means round-robin."""
+    if spec == "client_ip":
+        return client_ip.encode()
+    if spec == "path":
+        return path.encode()
+    name = spec.removeprefix("header:").lower().encode()
+    return next((v for n, v in request.headers if n == name), None)
+
+
 class HttpProxy:
     """Connection handler that routes HTTP/1.1 requests to upstreams by Host and path.
 
@@ -132,7 +142,13 @@ class HttpProxy:
         if route is None:
             await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
             return None
-        state = self._registry.pick(route.upstream)
+        upstream = config.upstreams[route.upstream]
+        key = (
+            _hash_key(upstream.hash_key, request, client_ip, path)
+            if upstream.balancer == "consistent_hash"
+            else None
+        )
+        state = self._registry.pick(route.upstream, key)
         if state is None:
             await self._reject(client, 503, f"no available target for {route.upstream!r}")
             return None

@@ -160,7 +160,7 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
     if not isinstance(name, str) or not name:
         raise ConfigError(f"{where}: name must be a non-empty string")
     spec = _mapping(spec, where)
-    _no_unknown_keys(spec, {"targets", "pool", "balancer"}, where)
+    _no_unknown_keys(spec, {"targets", "pool", "balancer", "hash_key"}, where)
     raw_targets = spec.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
         raise ConfigError(f"{where}.targets: must be a non-empty list of HOST:PORT")
@@ -173,11 +173,20 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
     balancer = spec.get("balancer", "round_robin")
     if balancer not in BALANCERS:
         raise ConfigError(f"{where}.balancer: must be one of {sorted(BALANCERS)}")
+    hash_key = spec.get("hash_key", "client_ip")
+    valid_key = hash_key in ("client_ip", "path") or (
+        isinstance(hash_key, str) and hash_key.startswith("header:") and len(hash_key) > 7
+    )
+    if not valid_key:
+        raise ConfigError(f"{where}.hash_key: use client_ip, path or header:<Name>")
+    if "hash_key" in spec and balancer != "consistent_hash":
+        raise ConfigError(f"{where}.hash_key: only used with balancer: consistent_hash")
     return Upstream(
         name,
         tuple(targets),
         pool=_parse_pool(spec.get("pool"), f"{where}.pool"),
         balancer=balancer,
+        hash_key=hash_key,
     )
 
 

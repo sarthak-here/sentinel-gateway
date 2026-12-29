@@ -66,3 +66,17 @@ async def test_least_connections_avoids_the_busy_target() -> None:
         assert len(set(fast)) == 1  # every quick request went to the idle target
         gate.set()
         assert (await slow).text == "slow"
+
+
+async def test_consistent_hash_is_sticky_per_header_value() -> None:
+    async with cluster(3, balancer="consistent_hash", hash_key="header:X-User") as (_, client, _):
+        owners = {}
+        for user in (f"user-{i}" for i in range(30)):
+            first = (await client.get("/", headers={"X-User": user})).text
+            again = {(await client.get("/", headers={"X-User": user})).text for _ in range(3)}
+            assert again == {first}  # same user, same target every time
+            owners[user] = first
+        assert len(set(owners.values())) == 3  # and users are spread over all targets
+        # no header -> round-robin fallback
+        rr = [(await client.get("/")).text for _ in range(3)]
+        assert sorted(rr) == ["0", "1", "2"]

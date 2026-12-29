@@ -86,7 +86,7 @@ class UpstreamRegistry:
             self._upstreams[name] = _UpstreamRuntime(
                 upstream,
                 [self._states[(name, t)] for t in upstream.targets],
-                balancer or make_balancer(upstream.balancer),
+                balancer or make_balancer(upstream.balancer, upstream.targets),
             )
 
     def pick(self, upstream: str, key: bytes | None = None) -> TargetState | None:

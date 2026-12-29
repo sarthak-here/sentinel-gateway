@@ -37,7 +37,8 @@ class Upstream:
     name: str
     targets: tuple[Target, ...]
     pool: PoolSettings = PoolSettings()
-    balancer: str = "round_robin"  # round_robin | least_connections
+    balancer: str = "round_robin"  # round_robin | least_connections | consistent_hash
+    hash_key: str = "client_ip"  # consistent_hash only: client_ip | path | header:<Name>
 
 
 @dataclass(frozen=True, slots=True)

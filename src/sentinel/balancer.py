@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import bisect
+import hashlib
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
@@ -54,11 +56,53 @@ class LeastConnections:
         return best
 
 
-BALANCERS: dict[str, Callable[[], Balancer]] = {
-    "round_robin": RoundRobin,
-    "least_connections": LeastConnections,
+def ring_hash(data: bytes) -> int:
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "big")
+
+
+class ConsistentHash:
+    """Sticky routing: the same key (client IP, user id header, path) keeps going
+    to the same target, e.g. to reuse a per-user cache on that target.
+
+    A naive ``hash(key) % n`` remaps almost every key when n changes. On a hash
+    ring each target owns many points (virtual nodes, for an even spread), a key
+    goes to the next point clockwise, and adding or removing one target only
+    moves the keys that target owns, about 1/n of them.
+
+    The ring holds *all* configured targets. Unavailable ones are skipped by
+    walking clockwise, so a target that goes down only sheds its own keys and
+    gets them back when it recovers. Requests without a key fall back to
+    round-robin.
+    """
+
+    def __init__(self, targets: Sequence[Target], vnodes: int = 160) -> None:
+        ring = sorted(
+            ((ring_hash(f"{t.authority}#{i}".encode()), t) for t in targets for i in range(vnodes)),
+            key=lambda point: point[0],
+        )
+        self._points = [h for h, _ in ring]
+        self._owners = [t for _, t in ring]
+        self._fallback = RoundRobin()
+
+    def pick[C: Candidate](self, candidates: Sequence[C], key: bytes | None) -> C:
+        if key is None or not self._points:
+            return self._fallback.pick(candidates)
+        available = {c.target: c for c in candidates}
+        n = len(self._points)
+        start = bisect.bisect(self._points, ring_hash(key))
+        for i in range(n):
+            chosen = available.get(self._owners[(start + i) % n])
+            if chosen is not None:
+                return chosen
+        return self._fallback.pick(candidates)
+
+
+BALANCERS: dict[str, Callable[[Sequence[Target]], Balancer]] = {
+    "round_robin": lambda targets: RoundRobin(),
+    "least_connections": lambda targets: LeastConnections(),
+    "consistent_hash": ConsistentHash,
 }
 
 
-def make_balancer(name: str) -> Balancer:
-    return BALANCERS[name]()
+def make_balancer(name: str, targets: Sequence[Target]) -> Balancer:
+    return BALANCERS[name](targets)
