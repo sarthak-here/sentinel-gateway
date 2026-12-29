@@ -1,0 +1,22 @@
+# Example Sentinel config: uv run sentinel --config examples/gateway.yaml
+upstreams:
+  users:
+    targets: ["127.0.0.1:9001"]
+  orders:
+    targets: ["127.0.0.1:9002"]
+  web:
+    targets: ["127.0.0.1:9003"]
+
+routes:
+  # api.example.com/users/42 -> users service sees /42
+  - host: api.example.com
+    path_prefix: /users
+    upstream: users
+    strip_prefix: true
+  # any *.example.com host, /orders/... -> orders service (path unchanged)
+  - host: "*.example.com"
+    path_prefix: /orders
+    upstream: orders
+  # everything else
+  - path_prefix: /
+    upstream: web

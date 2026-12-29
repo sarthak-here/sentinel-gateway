@@ -7,6 +7,7 @@ license = "MIT"
 requires-python = ">=3.13"
 dependencies = [
     "h11>=0.16.0",
+    "pyyaml>=6.0.5",
     "uvloop>=0.21; sys_platform != 'win32'",
 ]
 
@@ -21,6 +22,7 @@ dev = [
     "pytest-asyncio>=0.25",
     "pytest-timeout>=2.3",
     "ruff>=0.8",
+    "types-pyyaml>=6.0.12.20261226",
 ]
 
 [build-system]

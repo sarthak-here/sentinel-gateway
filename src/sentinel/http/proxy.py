@@ -10,8 +10,10 @@ from http import HTTPStatus
 import h11
 
 from sentinel.config import Settings
+from sentinel.gateway_config import ConfigHolder, GatewayConfig
 from sentinel.http.limits import BodyCounter, BodyTooLargeError, check_declared_length
 from sentinel.http.stream import H11Stream
+from sentinel.routing import BadTargetError, Target, normalize_host, request_path
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +29,7 @@ class _RejectError(Exception):
 
 
 class HttpProxy:
-    """Connection handler that reverse-proxies HTTP/1.1 requests to one upstream.
+    """Connection handler that routes HTTP/1.1 requests to upstreams by Host and path.
 
     Bodies are streamed chunk by chunk in both directions, so memory use per
     request stays bounded no matter how large the body is. Client connections
@@ -35,8 +37,11 @@ class HttpProxy:
     (Upstream connections are opened per request for now; pooling comes later.)
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, config: ConfigHolder | None = None) -> None:
         self._s = settings
+        self._config = config or ConfigHolder(
+            GatewayConfig.single(settings.upstream_host, settings.upstream_port)
+        )
 
     async def __call__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         s = self._s
@@ -66,9 +71,27 @@ class HttpProxy:
         s = self._s
         try:
             check_declared_length(request.headers, s.max_body_bytes)
+            path = request_path(request.target)
         except BodyTooLargeError as exc:
             await self._reject(client, exc.status_code, str(exc))
             return False
+        except BadTargetError as exc:
+            await self._reject(client, 400, str(exc))
+            return False
+
+        config = self._config.current  # one snapshot for the whole request
+        host = normalize_host(next((v for n, v in request.headers if n == b"host"), None))
+        route = config.router.match(host, path)
+        if route is None:
+            await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
+            return False
+        target = config.upstreams[route.upstream].targets[0]  # load balancing comes later
+        request = h11.Request(
+            method=request.method,
+            target=route.rewrite(request.target),
+            headers=request.headers,
+            http_version=request.http_version,
+        )
 
         if client.conn.they_are_waiting_for_100_continue:
             # The client holds its body until we say go. We have already accepted
@@ -77,11 +100,9 @@ class HttpProxy:
 
         try:
             async with asyncio.timeout(s.connect_timeout):
-                up_reader, up_writer = await asyncio.open_connection(
-                    s.upstream_host, s.upstream_port
-                )
+                up_reader, up_writer = await asyncio.open_connection(target.host, target.port)
         except (OSError, TimeoutError) as exc:
-            log.warning("upstream connect failed: %r", exc)
+            log.warning("upstream %s connect failed: %r", target, exc)
             await self._reject(client, 502, "upstream unavailable")
             return False
 
@@ -89,15 +110,17 @@ class HttpProxy:
             h11.Connection(h11.CLIENT), up_reader, up_writer, max_header_bytes=s.max_header_bytes
         )
         try:
-            return await self._forward(client, upstream, request)
+            return await self._forward(client, upstream, request, target)
         finally:
             up_writer.close()
             with contextlib.suppress(OSError, asyncio.CancelledError):
                 await up_writer.wait_closed()
 
-    async def _forward(self, client: H11Stream, upstream: H11Stream, request: h11.Request) -> bool:
+    async def _forward(
+        self, client: H11Stream, upstream: H11Stream, request: h11.Request, target: Target
+    ) -> bool:
         try:
-            await self._send_request(client, upstream, request)
+            await self._send_request(client, upstream, request, target)
             response = await self._read_response_head(upstream)
         except _RejectError as exc:
             log.warning("rejecting: %s", exc)
@@ -113,7 +136,7 @@ class HttpProxy:
         return await self._stream_response(client, upstream)
 
     async def _send_request(
-        self, client: H11Stream, upstream: H11Stream, request: h11.Request
+        self, client: H11Stream, upstream: H11Stream, request: h11.Request, target: Target
     ) -> None:
         """Send the request head, then stream the body chunk by chunk."""
         s = self._s
@@ -122,7 +145,7 @@ class HttpProxy:
                 h11.Request(
                     method=request.method,
                     target=request.target,
-                    headers=self._request_headers(request),
+                    headers=self._request_headers(request, target),
                 )
             )
             counter = BodyCounter(s.max_body_bytes)
@@ -177,11 +200,11 @@ class HttpProxy:
         except (h11.RemoteProtocolError, OSError) as exc:
             raise _RejectError(502, f"bad upstream response: {exc!r}") from None
 
-    def _request_headers(self, request: h11.Request) -> Headers:
+    def _request_headers(self, request: h11.Request, target: Target) -> Headers:
         # Expect: 100-continue was answered by us; don't make the upstream wait for it.
         headers: Headers = [(n, v) for n, v in request.headers if n != b"expect"]
         if not any(name == b"host" for name, _ in headers):  # HTTP/1.0 clients may omit it
-            headers.append((b"host", f"{self._s.upstream_host}:{self._s.upstream_port}".encode()))
+            headers.append((b"host", target.authority.encode()))
         return headers
 
     async def _reject(self, client: H11Stream, status: int, detail: str) -> None:

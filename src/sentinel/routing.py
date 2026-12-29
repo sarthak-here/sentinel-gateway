@@ -1,0 +1,134 @@
+"""Routing table: pick a route (and so an upstream) from the request's Host and path."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """One upstream server address."""
+
+    host: str
+    port: int
+
+    @property
+    def authority(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}"
+
+    def __str__(self) -> str:
+        return self.authority
+
+
+@dataclass(frozen=True, slots=True)
+class Upstream:
+    name: str
+    targets: tuple[Target, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Route:
+    upstream: str
+    path_prefix: str = "/"
+    host: str | None = None  # exact ("api.example.com") or wildcard ("*.example.com")
+    strip_prefix: bool = False
+
+    @property
+    def _prefix(self) -> str:
+        return self.path_prefix.rstrip("/")
+
+    def host_matches(self, host: str | None) -> bool:
+        if self.host is None:
+            return True
+        if host is None:
+            return False
+        if self.host.startswith("*."):
+            return host.endswith(self.host[1:]) and len(host) > len(self.host) - 1
+        return host == self.host
+
+    def path_matches(self, path: str) -> bool:
+        """Prefix match on segment boundaries: /users matches /users and /users/1, not /usersx."""
+        prefix = self._prefix
+        return not prefix or path == prefix or path.startswith(prefix + "/")
+
+    def rewrite(self, target: bytes) -> bytes:
+        """Apply strip_prefix to a request target (path plus optional query)."""
+        if not self.strip_prefix or not self._prefix:
+            return target
+        path, sep, query = target.partition(b"?")
+        rest = path[len(self._prefix.encode()) :] or b"/"
+        return rest + sep + query
+
+    @property
+    def specificity(self) -> tuple[int, int, int]:
+        """Sort key: exact host > wildcard host (longer suffix first) > any host, then
+        longest path prefix. Host is chosen first, like nginx server blocks."""
+        if self.host is None:
+            host_rank, host_len = 0, 0
+        elif self.host.startswith("*."):
+            host_rank, host_len = 1, len(self.host)
+        else:
+            host_rank, host_len = 2, len(self.host)
+        return host_rank, host_len, len(self._prefix)
+
+
+class Router:
+    def __init__(self, routes: Iterable[Route]) -> None:
+        indexed = list(enumerate(routes))
+        # Most specific first; declaration order breaks ties.
+        indexed.sort(key=lambda item: (tuple(-x for x in item[1].specificity), item[0]))
+        self._routes = tuple(route for _, route in indexed)
+
+    @property
+    def routes(self) -> tuple[Route, ...]:
+        return self._routes
+
+    def match(self, host: str | None, path: str) -> Route | None:
+        for route in self._routes:
+            if route.host_matches(host) and route.path_matches(path):
+                return route
+        return None
+
+
+class BadTargetError(ValueError):
+    pass
+
+
+# "." or ".." as a whole path segment, raw or percent-encoded (%2e / %2E).
+_DOT_SEGMENT = re.compile(r"(^|/)(\.|%2e){1,2}(/|$)", re.IGNORECASE)
+
+
+def request_path(target: bytes) -> str:
+    """Extract the path used for routing from a request target.
+
+    Requests with dot-segments are rejected: matching "/public/../admin" against
+    the "/public" route and letting the upstream normalise it to "/admin" would
+    bypass any route-level protection on /admin.
+    """
+    text = target.decode("ascii", errors="strict") if target.isascii() else ""
+    if not text:
+        raise BadTargetError("request target must be non-empty ASCII")
+    if text.startswith(("http://", "https://")):  # absolute-form
+        text = urlsplit(text).path or "/"
+    path = text.split("?", 1)[0].split("#", 1)[0]
+    if not path.startswith("/"):
+        raise BadTargetError(f"unsupported request target {text!r}")
+    if _DOT_SEGMENT.search(path):
+        raise BadTargetError("dot-segments are not allowed in the path")
+    return path
+
+
+def normalize_host(raw: bytes | None) -> str | None:
+    """Lower-case the Host header value and drop the port (and IPv6 brackets)."""
+    if not raw:
+        return None
+    host = raw.decode("latin-1").strip().lower()
+    if host.startswith("["):
+        host = host[1 : host.find("]")] if "]" in host else host
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.rstrip(".") or None
