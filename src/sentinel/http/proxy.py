@@ -14,6 +14,8 @@ from sentinel.gateway_config import ConfigHolder, GatewayConfig
 from sentinel.http.headers import client_response_headers, upstream_request_headers
 from sentinel.http.limits import BodyCounter, BodyTooLargeError, check_declared_length
 from sentinel.http.stream import H11Stream
+from sentinel.pool import PoolTimeoutError
+from sentinel.registry import TargetState, UpstreamRegistry
 from sentinel.routing import BadTargetError, normalize_host, request_path
 
 log = logging.getLogger(__name__)
@@ -27,13 +29,31 @@ class _RejectError(Exception):
         self.status = status
 
 
+class _UpstreamIOError(_RejectError):
+    """The upstream connection failed before any response byte arrived."""
+
+
+class _StaleConnectionError(Exception):
+    """A reused pooled connection failed in a way that makes a retry safe."""
+
+
+_IDEMPOTENT = frozenset({b"GET", b"HEAD", b"OPTIONS", b"PUT", b"DELETE", b"TRACE"})
+
+
+def _has_body(request: h11.Request) -> bool:
+    for name, value in request.headers:
+        if name == b"transfer-encoding" or (name == b"content-length" and value != b"0"):
+            return True
+    return False
+
+
 class HttpProxy:
     """Connection handler that routes HTTP/1.1 requests to upstreams by Host and path.
 
     Bodies are streamed chunk by chunk in both directions, so memory use per
     request stays bounded no matter how large the body is. Client connections
-    are kept alive across requests whenever both sides finished cleanly.
-    (Upstream connections are opened per request for now; pooling comes later.)
+    are kept alive across requests whenever both sides finished cleanly, and
+    upstream connections are pooled per target.
     """
 
     def __init__(self, settings: Settings, config: ConfigHolder | None = None) -> None:
@@ -41,6 +61,17 @@ class HttpProxy:
         self._config = config or ConfigHolder(
             GatewayConfig.single(settings.upstream_host, settings.upstream_port)
         )
+        self._registry = UpstreamRegistry(settings)
+        self._registry.sync(self._config.current)
+        self._config.subscribe(self._registry.sync)
+
+    @property
+    def registry(self) -> UpstreamRegistry:
+        return self._registry
+
+    async def aclose(self) -> None:
+        """Close pooled upstream connections (called by Server on shutdown)."""
+        await self._registry.aclose()
 
     async def __call__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         s = self._s
@@ -69,24 +100,41 @@ class HttpProxy:
 
     async def _exchange(self, client: H11Stream, request: h11.Request, client_ip: str) -> bool:
         """Proxy one request/response. Returns True if it completed cleanly."""
-        s = self._s
+        resolved = await self._resolve(client, request, client_ip)
+        if resolved is None:
+            return False
+        state, outgoing = resolved
+        if client.conn.they_are_waiting_for_100_continue:
+            # The client holds its body until we say go. We have already accepted
+            # the head (size limits passed), so tell it to send the body.
+            await client.send(h11.InformationalResponse(status_code=100, headers=[]))
+        retry_safe = request.method in _IDEMPOTENT and not _has_body(request)
+        return await self._via_pool(client, state, outgoing, retry_safe=retry_safe)
+
+    async def _resolve(
+        self, client: H11Stream, request: h11.Request, client_ip: str
+    ) -> tuple[TargetState, h11.Request] | None:
+        """Validate, route and pick a target; on failure answer the client and return None."""
         try:
-            check_declared_length(request.headers, s.max_body_bytes)
+            check_declared_length(request.headers, self._s.max_body_bytes)
             path = request_path(request.target)
         except BodyTooLargeError as exc:
             await self._reject(client, exc.status_code, str(exc))
-            return False
+            return None
         except BadTargetError as exc:
             await self._reject(client, 400, str(exc))
-            return False
+            return None
 
         config = self._config.current  # one snapshot for the whole request
         host = normalize_host(next((v for n, v in request.headers if n == b"host"), None))
         route = config.router.match(host, path)
         if route is None:
             await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
-            return False
-        target = config.upstreams[route.upstream].targets[0]  # load balancing comes later
+            return None
+        state = self._registry.pick(route.upstream)
+        if state is None:
+            await self._reject(client, 503, f"no available target for {route.upstream!r}")
+            return None
         outgoing = h11.Request(
             method=request.method,
             target=route.rewrite(request.target),
@@ -94,38 +142,56 @@ class HttpProxy:
                 request.headers,
                 client_ip=client_ip,
                 proto="http",
-                upstream_authority=target.authority,
-                trust_forwarded=s.trust_forwarded,
+                upstream_authority=state.target.authority,
+                trust_forwarded=self._s.trust_forwarded,
             ),
         )
+        return state, outgoing
 
-        if client.conn.they_are_waiting_for_100_continue:
-            # The client holds its body until we say go. We have already accepted
-            # the head (size limits passed), so tell it to send the body.
-            await client.send(h11.InformationalResponse(status_code=100, headers=[]))
+    async def _via_pool(
+        self, client: H11Stream, state: TargetState, outgoing: h11.Request, *, retry_safe: bool
+    ) -> bool:
+        """Send through a pooled connection.
 
-        try:
-            async with asyncio.timeout(s.connect_timeout):
-                up_reader, up_writer = await asyncio.open_connection(target.host, target.port)
-        except (OSError, TimeoutError) as exc:
-            log.warning("upstream %s connect failed: %r", target, exc)
-            await self._reject(client, 502, "upstream unavailable")
-            return False
+        A pooled connection can die while idle (the upstream closed it). If that
+        is what failed, and the request is safe to send twice (idempotent, no
+        body to replay), retry once on a brand-new connection.
+        """
+        for attempt in (1, 2):
+            try:
+                conn = await state.pool.acquire(fresh=attempt == 2)
+            except PoolTimeoutError as exc:
+                await self._reject(client, 503, str(exc))
+                return False
+            except (OSError, TimeoutError) as exc:
+                log.warning("upstream %s connect failed: %r", state.target, exc)
+                await self._reject(client, 502, "upstream unavailable")
+                return False
+            reusable = False
+            try:
+                ok = await self._forward(
+                    client, conn.stream, outgoing, retry_ok=retry_safe and conn.reused
+                )
+                reusable = ok and conn.stream.reusable()
+                return ok
+            except _StaleConnectionError:
+                log.info("reused connection to %s was stale; retrying", state.target)
+            finally:
+                state.pool.release(conn, reusable=reusable)
+        return False  # unreachable: the second attempt never raises _StaleConnectionError
 
-        upstream = H11Stream(
-            h11.Connection(h11.CLIENT), up_reader, up_writer, max_header_bytes=s.max_header_bytes
-        )
-        try:
-            return await self._forward(client, upstream, outgoing)
-        finally:
-            up_writer.close()
-            with contextlib.suppress(OSError, asyncio.CancelledError):
-                await up_writer.wait_closed()
-
-    async def _forward(self, client: H11Stream, upstream: H11Stream, outgoing: h11.Request) -> bool:
+    async def _forward(
+        self, client: H11Stream, upstream: H11Stream, outgoing: h11.Request, *, retry_ok: bool
+    ) -> bool:
         try:
             await self._send_request(client, upstream, outgoing)
             response = await self._read_response_head(upstream)
+        except _UpstreamIOError as exc:
+            if retry_ok:
+                raise _StaleConnectionError from exc
+            log.warning("rejecting: %s", exc)
+            await self._reject(client, exc.status, str(exc))
+            return False
         except _RejectError as exc:
             log.warning("rejecting: %s", exc)
             await self._reject(client, exc.status, str(exc))
@@ -143,28 +209,34 @@ class HttpProxy:
         self, client: H11Stream, upstream: H11Stream, outgoing: h11.Request
     ) -> None:
         """Send the request head, then stream the body chunk by chunk."""
-        s = self._s
-        try:
-            await upstream.send(outgoing)
-            counter = BodyCounter(s.max_body_bytes)
-            while True:
-                event = await client.next_event(s.idle_timeout)
+        await self._upstream_send(upstream, outgoing)
+        counter = BodyCounter(self._s.max_body_bytes)
+        # On a retry the client's (empty) body was already consumed.
+        while client.conn.their_state is h11.SEND_BODY:
+            try:
+                event = await client.next_event(self._s.idle_timeout)
                 if isinstance(event, h11.Data):
                     counter.add(len(event.data))
-                    await upstream.send(h11.Data(data=event.data))
-                elif isinstance(event, h11.EndOfMessage):
-                    await upstream.send(h11.EndOfMessage())
-                    return
-                else:
-                    raise h11.RemoteProtocolError(f"unexpected {event!r}", 400)
-        except BodyTooLargeError as exc:
-            raise _RejectError(exc.status_code, str(exc)) from None
-        except h11.RemoteProtocolError as exc:
-            raise _RejectError(exc.error_status_hint, str(exc)) from None
-        except TimeoutError:
-            raise _RejectError(408, "request body timeout") from None
+            except BodyTooLargeError as exc:
+                raise _RejectError(exc.status_code, str(exc)) from None
+            except h11.RemoteProtocolError as exc:
+                raise _RejectError(exc.error_status_hint, str(exc)) from None
+            except TimeoutError:
+                raise _RejectError(408, "request body timeout") from None
+            except OSError as exc:
+                raise _RejectError(400, f"client read failed: {exc!r}") from None
+            if isinstance(event, h11.Data):
+                await self._upstream_send(upstream, h11.Data(data=event.data))
+            elif not isinstance(event, h11.EndOfMessage):
+                raise _RejectError(400, f"unexpected {event!r}")
+        await self._upstream_send(upstream, h11.EndOfMessage())
+
+    @staticmethod
+    async def _upstream_send(upstream: H11Stream, event: h11.Event) -> None:
+        try:
+            await upstream.send(event)
         except (OSError, h11.LocalProtocolError) as exc:
-            raise _RejectError(502, f"upstream write failed: {exc!r}") from None
+            raise _UpstreamIOError(502, f"upstream write failed: {exc!r}") from None
 
     async def _stream_response(self, client: H11Stream, upstream: H11Stream) -> bool:
         """Stream the response body. The head is already sent, so on failure the
@@ -191,12 +263,12 @@ class HttpProxy:
                     if isinstance(event, h11.Response):
                         return event
                     if not isinstance(event, h11.InformationalResponse):
-                        raise _RejectError(502, f"unexpected {event!r}")
+                        raise _UpstreamIOError(502, f"unexpected {event!r}")
                     # Interim 1xx responses are not forwarded yet.
         except TimeoutError:
             raise _RejectError(504, "upstream response timeout") from None
         except (h11.RemoteProtocolError, OSError) as exc:
-            raise _RejectError(502, f"bad upstream response: {exc!r}") from None
+            raise _UpstreamIOError(502, f"bad upstream response: {exc!r}") from None
 
     async def _reject(self, client: H11Stream, status: int, detail: str) -> None:
         """Send a short error response with Connection: close, if still possible."""

@@ -80,6 +80,10 @@ class Server:
                 await asyncio.gather(*still_running, return_exceptions=True)
         # On 3.12+ wait_closed() also waits for open connections, so it runs last.
         await self._server.wait_closed()
+        # Handlers that own resources (e.g. upstream connection pools) release them now.
+        aclose = getattr(self._handler, "aclose", None)
+        if aclose is not None:
+            await aclose()
         log.info("server stopped")
 
     async def _on_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

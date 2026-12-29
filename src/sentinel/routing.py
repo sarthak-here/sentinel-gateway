@@ -25,9 +25,18 @@ class Target:
 
 
 @dataclass(frozen=True, slots=True)
+class PoolSettings:
+    max_connections: int = 100  # in-use connections per target
+    max_idle: int = 16  # idle keep-alive connections kept per target
+    idle_timeout: float = 30.0  # drop idle connections older than this
+    acquire_timeout: float = 5.0  # wait for a free slot before answering 503
+
+
+@dataclass(frozen=True, slots=True)
 class Upstream:
     name: str
     targets: tuple[Target, ...]
+    pool: PoolSettings = PoolSettings()
 
 
 @dataclass(frozen=True, slots=True)

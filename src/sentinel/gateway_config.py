@@ -29,7 +29,7 @@ from typing import Any
 import yaml
 
 from sentinel.config import parse_address
-from sentinel.routing import Route, Router, Target, Upstream
+from sentinel.routing import PoolSettings, Route, Router, Target, Upstream
 
 log = logging.getLogger(__name__)
 
@@ -159,7 +159,7 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
     if not isinstance(name, str) or not name:
         raise ConfigError(f"{where}: name must be a non-empty string")
     spec = _mapping(spec, where)
-    _no_unknown_keys(spec, {"targets"}, where)
+    _no_unknown_keys(spec, {"targets", "pool"}, where)
     raw_targets = spec.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
         raise ConfigError(f"{where}.targets: must be a non-empty list of HOST:PORT")
@@ -169,7 +169,32 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
             targets.append(Target(*parse_address(str(value))))
         except ValueError as exc:
             raise ConfigError(f"{where}.targets[{i}]: {exc}") from None
-    return Upstream(name, tuple(targets))
+    return Upstream(name, tuple(targets), pool=_parse_pool(spec.get("pool"), f"{where}.pool"))
+
+
+def _parse_pool(raw: Any, where: str) -> PoolSettings:
+    if raw is None:
+        return PoolSettings()
+    spec = _mapping(raw, where)
+    _no_unknown_keys(spec, set(PoolSettings.__dataclass_fields__), where)
+    values: dict[str, Any] = {}
+    for key in ("max_connections", "max_idle"):
+        if key in spec:
+            values[key] = _number(
+                spec[key], f"{where}.{key}", integer=True, minimum=0 if key == "max_idle" else 1
+            )
+    for key in ("idle_timeout", "acquire_timeout"):
+        if key in spec:
+            values[key] = _number(spec[key], f"{where}.{key}", integer=False, minimum=0.001)
+    return PoolSettings(**values)
+
+
+def _number(value: Any, where: str, *, integer: bool, minimum: float) -> Any:
+    ok = isinstance(value, int) if integer else isinstance(value, int | float)
+    if isinstance(value, bool) or not ok or value < minimum:
+        kind = "an integer" if integer else "a number"
+        raise ConfigError(f"{where}: must be {kind} >= {minimum}")
+    return value
 
 
 def _parse_route(index: int, spec: Any, upstreams: Mapping[str, Upstream]) -> Route:
