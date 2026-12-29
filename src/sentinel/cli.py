@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 
 from sentinel import runtime
 from sentinel.config import Settings, parse_address
-from sentinel.gateway_config import ConfigHolder, GatewayConfig, load_config
+from sentinel.gateway_config import ConfigHolder, GatewayConfig, load_config, watch_config
 from sentinel.http.proxy import HttpProxy
 from sentinel.proxy import TcpProxy
 from sentinel.server import Handler, Server
@@ -55,9 +56,10 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
     )
 
 
-async def serve(settings: Settings, config: GatewayConfig) -> None:
+async def serve(settings: Settings, config: GatewayConfig, config_path: str | None) -> None:
+    holder = ConfigHolder(config, config_path)
     handler: Handler = (
-        HttpProxy(settings, ConfigHolder(config)) if settings.mode == "http" else TcpProxy(settings)
+        HttpProxy(settings, holder) if settings.mode == "http" else TcpProxy(settings)
     )
     server = Server(
         handler,
@@ -67,7 +69,13 @@ async def serve(settings: Settings, config: GatewayConfig) -> None:
     )
     await server.start()
     runtime.install_stop_signals(server.request_stop)
-    await server.serve()
+    async with asyncio.TaskGroup() as tg:
+        if config_path:
+            watcher = tg.create_task(watch_config(holder))
+            runtime.install_reload_signal(lambda: tg.create_task(holder.reload()))
+        await server.serve()
+        if config_path:
+            watcher.cancel()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -87,4 +95,4 @@ def main(argv: list[str] | None = None) -> None:
         level=args.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    runtime.run(serve(settings, config))
+    runtime.run(serve(settings, config, args.config))

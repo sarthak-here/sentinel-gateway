@@ -18,7 +18,10 @@ Example::
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import asyncio
+import hashlib
+import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,8 @@ import yaml
 
 from sentinel.config import parse_address
 from sentinel.routing import Route, Router, Target, Upstream
+
+log = logging.getLogger(__name__)
 
 
 class ConfigError(ValueError):
@@ -50,15 +55,76 @@ class GatewayConfig:
 
 
 class ConfigHolder:
-    """Holds the current config. Requests read ``current`` once and keep that
-    snapshot for their whole lifetime."""
+    """Holds the live config and swaps it atomically on reload.
 
-    def __init__(self, config: GatewayConfig) -> None:
+    Requests read ``current`` once and keep that snapshot for their whole
+    lifetime, so a reload never changes a request halfway through, and no
+    lock is needed: replacing one reference is atomic in the event loop.
+    A config that fails validation is rejected and the old one stays live.
+    """
+
+    def __init__(self, config: GatewayConfig, path: str | Path | None = None) -> None:
         self._current = config
+        self.path = Path(path) if path is not None else None
+        self.version = 1
+        self._listeners: list[Callable[[GatewayConfig], None]] = []
 
     @property
     def current(self) -> GatewayConfig:
         return self._current
+
+    def subscribe(self, listener: Callable[[GatewayConfig], None]) -> None:
+        self._listeners.append(listener)
+
+    def apply(self, config: GatewayConfig) -> None:
+        self._current = config
+        self.version += 1
+        log.info(
+            "config v%d live: %d route(s), %d upstream(s)",
+            self.version,
+            len(config.routes),
+            len(config.upstreams),
+        )
+        for listener in self._listeners:
+            listener(config)
+
+    async def reload(self) -> bool:
+        """Re-read the file (in a thread: file I/O must not block the loop)."""
+        if self.path is None:
+            return False
+        try:
+            config = await asyncio.to_thread(load_config, self.path)
+        except (ConfigError, OSError) as exc:
+            log.error("config reload rejected, keeping v%d: %s", self.version, exc)
+            return False
+        self.apply(config)
+        return True
+
+
+async def watch_config(holder: ConfigHolder, interval: float = 1.0) -> None:
+    """Poll the config file and reload when its content changes.
+
+    Polling a content hash works on every OS and ignores touch-only changes.
+    An editor's half-written save fails validation and is simply rejected;
+    the completed save is picked up on the next poll.
+    """
+    if holder.path is None:
+        return
+    path = holder.path
+
+    def fingerprint() -> bytes | None:
+        try:
+            return hashlib.sha256(path.read_bytes()).digest()
+        except OSError:
+            return None
+
+    last = await asyncio.to_thread(fingerprint)
+    while True:
+        await asyncio.sleep(interval)
+        current = await asyncio.to_thread(fingerprint)
+        if current is not None and current != last:
+            last = current
+            await holder.reload()
 
 
 # ---------------------------------------------------------------- loading

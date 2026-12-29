@@ -34,6 +34,18 @@ def install_stop_signals(stop: Callable[[], None]) -> None:
             loop.add_signal_handler(sig, stop)
 
 
+def install_reload_signal(reload: Callable[[], object]) -> None:
+    """Call ``reload`` on SIGHUP (the Unix convention for "re-read your config").
+
+    Windows has no SIGHUP; there the file watcher alone picks up changes.
+    """
+    sighup = getattr(signal, "SIGHUP", None)
+    if sighup is None:
+        return
+    with contextlib.suppress(NotImplementedError, RuntimeError):
+        asyncio.get_running_loop().add_signal_handler(sighup, reload)
+
+
 def run(main: Coroutine[Any, Any, None]) -> None:
     factory = loop_factory()
     log.info("event loop: %s", "uvloop" if factory else "asyncio default")
