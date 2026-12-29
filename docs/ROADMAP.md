@@ -24,10 +24,10 @@ _Learn: HTTP message framing, keep-alive, chunked encoding, streaming bodies_
 
 _Learn: Hop-by-hop headers, X-Forwarded-For/Proto, atomic config swap_
 
-- [ ] `feat(router): host and path-prefix routing from YAML config`
-- [ ] `feat(proxy): strip hop-by-hop headers and add X-Forwarded-* headers`
-- [ ] `feat(config): hot-reload config by atomic reference swap`
-- [ ] `test: routing table unit tests`
+- [x] `feat(router): host and path-prefix routing from YAML config`
+- [x] `feat(proxy): strip hop-by-hop headers and add X-Forwarded-* headers`
+- [x] `feat(config): hot-reload config by atomic reference swap`
+- [x] `test: routing table unit tests`
 
 ## Day 4: Connection pool + load balancing + health checks
 

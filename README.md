@@ -50,21 +50,32 @@ Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
-# HTTP reverse proxy (default): forward :8080 to a service on :9000
+# route by host and path from a config file (hot-reloaded on save or SIGHUP)
+uv run sentinel --listen 127.0.0.1:8080 --config examples/gateway.yaml
+
+# or send everything to one upstream
 uv run sentinel --listen 127.0.0.1:8080 --upstream 127.0.0.1:9000
 
 # raw TCP (layer 4) mode
 uv run sentinel --mode tcp --listen 127.0.0.1:8080 --upstream 127.0.0.1:9000
 
-# checks
+# checks (locally, then in a Linux container like CI)
 uv run ruff check && uv run mypy && uv run pytest
+sh scripts/check-linux.sh
 ```
 
-Current stage: an HTTP/1.1 reverse proxy on h11. It streams bodies both ways
-without buffering, keeps client connections alive, handles chunked encoding and
-`Expect: 100-continue`, enforces header (431) and body (413) limits, and maps
-upstream failures to 502/504. Routing, pooling and load balancing come next
-(see the roadmap).
+Current stage: an HTTP/1.1 reverse proxy on h11 with:
+
+- **Routing** by exact or wildcard host and path prefix (most specific wins), optional
+  prefix stripping, and 400 for dot-segment paths (`/public/../admin`) that could bypass routes.
+- **Header hygiene**: hop-by-hop headers removed in both directions; `X-Forwarded-For/Proto/Host`
+  and `Via` added; client-supplied `X-Forwarded-*` discarded unless `--trust-forwarded`.
+- **Hot reload**: immutable config swapped atomically. In-flight requests keep their snapshot,
+  and invalid configs are rejected while the old one stays live.
+- **Streaming**: bodies streamed both ways, keep-alive, chunked, `Expect: 100-continue`, 431/413
+  limits, and 502/504 on upstream failure.
+
+Connection pooling, load balancing and health checks come next (see the roadmap).
 
 ## Tech stack
 
@@ -91,7 +102,7 @@ upstream failures to 502/504. Routing, pooling and load balancing come next
 
 - [x] **Scaffold + raw asyncio TCP proxy**
 - [x] **HTTP/1.1 reverse proxy**
-- [ ] **Routing + header hygiene + hot reload**
+- [x] **Routing + header hygiene + hot reload**
 - [ ] **Connection pool + load balancing + health checks**
 - [ ] **Resilience patterns**
 - [ ] **Security I: authentication**
