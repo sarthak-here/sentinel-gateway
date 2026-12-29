@@ -37,6 +37,7 @@ class Upstream:
     name: str
     targets: tuple[Target, ...]
     pool: PoolSettings = PoolSettings()
+    balancer: str = "round_robin"  # round_robin | least_connections
 
 
 @dataclass(frozen=True, slots=True)

@@ -28,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
 from sentinel.routing import PoolSettings, Route, Router, Target, Upstream
 
@@ -159,7 +160,7 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
     if not isinstance(name, str) or not name:
         raise ConfigError(f"{where}: name must be a non-empty string")
     spec = _mapping(spec, where)
-    _no_unknown_keys(spec, {"targets", "pool"}, where)
+    _no_unknown_keys(spec, {"targets", "pool", "balancer"}, where)
     raw_targets = spec.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
         raise ConfigError(f"{where}.targets: must be a non-empty list of HOST:PORT")
@@ -169,7 +170,15 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
             targets.append(Target(*parse_address(str(value))))
         except ValueError as exc:
             raise ConfigError(f"{where}.targets[{i}]: {exc}") from None
-    return Upstream(name, tuple(targets), pool=_parse_pool(spec.get("pool"), f"{where}.pool"))
+    balancer = spec.get("balancer", "round_robin")
+    if balancer not in BALANCERS:
+        raise ConfigError(f"{where}.balancer: must be one of {sorted(BALANCERS)}")
+    return Upstream(
+        name,
+        tuple(targets),
+        pool=_parse_pool(spec.get("pool"), f"{where}.pool"),
+        balancer=balancer,
+    )
 
 
 def _parse_pool(raw: Any, where: str) -> PoolSettings:

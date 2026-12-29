@@ -109,7 +109,8 @@ class HttpProxy:
             # the head (size limits passed), so tell it to send the body.
             await client.send(h11.InformationalResponse(status_code=100, headers=[]))
         retry_safe = request.method in _IDEMPOTENT and not _has_body(request)
-        return await self._via_pool(client, state, outgoing, retry_safe=retry_safe)
+        with state.track():
+            return await self._via_pool(client, state, outgoing, retry_safe=retry_safe)
 
     async def _resolve(
         self, client: H11Stream, request: h11.Request, client_ip: str

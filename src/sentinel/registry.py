@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
+from sentinel.balancer import Balancer, make_balancer
 from sentinel.config import Settings
 from sentinel.gateway_config import GatewayConfig
 from sentinel.pool import ConnectionPool
@@ -25,17 +28,31 @@ StateKey = tuple[str, Target]  # (upstream name, target)
 class TargetState:
     target: Target
     pool: ConnectionPool
+    # Counted from the moment a target is picked (not when a pooled connection is
+    # acquired), so a burst of simultaneous picks already sees each other.
+    in_flight: int = 0
 
-    @property
-    def in_flight(self) -> int:
-        return self.pool.active
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        self.in_flight += 1
+        try:
+            yield
+        finally:
+            self.in_flight -= 1
+
+
+@dataclass(eq=False)
+class _UpstreamRuntime:
+    upstream: Upstream
+    states: list[TargetState]
+    balancer: Balancer
 
 
 class UpstreamRegistry:
     def __init__(self, settings: Settings) -> None:
         self._s = settings
         self._states: dict[StateKey, TargetState] = {}
-        self._upstreams: dict[str, tuple[Upstream, list[TargetState]]] = {}
+        self._upstreams: dict[str, _UpstreamRuntime] = {}
         self._closing: set[asyncio.Task[None]] = set()
 
     def sync(self, config: GatewayConfig) -> None:
@@ -60,16 +77,23 @@ class UpstreamRegistry:
                         max_header_bytes=self._s.max_header_bytes,
                     ),
                 )
-        self._upstreams = {
-            name: (upstream, [self._states[(name, t)] for t in upstream.targets])
-            for name, upstream in config.upstreams.items()
-        }
+        previous = self._upstreams
+        self._upstreams = {}
+        for name, upstream in config.upstreams.items():
+            old = previous.get(name)
+            # Keep the balancer (and its position) if the upstream did not change.
+            balancer = old.balancer if old and old.upstream == upstream else None
+            self._upstreams[name] = _UpstreamRuntime(
+                upstream,
+                [self._states[(name, t)] for t in upstream.targets],
+                balancer or make_balancer(upstream.balancer),
+            )
 
-    def pick(self, upstream: str) -> TargetState | None:
-        entry = self._upstreams.get(upstream)
-        if entry is None:  # removed by a reload after the request took its snapshot
+    def pick(self, upstream: str, key: bytes | None = None) -> TargetState | None:
+        runtime = self._upstreams.get(upstream)
+        if runtime is None:  # removed by a reload after the request took its snapshot
             return None
-        return entry[1][0]  # load balancing comes later
+        return runtime.balancer.pick(runtime.states, key)
 
     def state(self, upstream: str, target: Target) -> TargetState:
         return self._states[(upstream, target)]
