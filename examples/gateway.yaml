@@ -1,11 +1,22 @@
 # Example Sentinel config: uv run sentinel --config examples/gateway.yaml
+# Edits are picked up live (file watcher, or SIGHUP on Unix).
 upstreams:
   users:
-    targets: ["127.0.0.1:9001"]
-  orders:
-    targets: ["127.0.0.1:9002"]
+    targets: ["127.0.0.1:9001", "127.0.0.1:9002"]
+    balancer: least_connections
+    health_check:            # eject after 3 failed probes, re-admit after 2 passes
+      path: /healthz
+      interval: 5
+      timeout: 1
+    pool:
+      max_connections: 100   # in-use connections per target (503 when exhausted)
+      max_idle: 16
+  carts:
+    targets: ["127.0.0.1:9003", "127.0.0.1:9004", "127.0.0.1:9005"]
+    balancer: consistent_hash
+    hash_key: "header:X-User-Id"   # same user -> same target (warm per-user cache)
   web:
-    targets: ["127.0.0.1:9003"]
+    targets: ["127.0.0.1:9006"]
 
 routes:
   # api.example.com/users/42 -> users service sees /42
@@ -13,10 +24,10 @@ routes:
     path_prefix: /users
     upstream: users
     strip_prefix: true
-  # any *.example.com host, /orders/... -> orders service (path unchanged)
+  # any *.example.com host, /carts/... -> carts service (path unchanged)
   - host: "*.example.com"
-    path_prefix: /orders
-    upstream: orders
+    path_prefix: /carts
+    upstream: carts
   # everything else
   - path_prefix: /
     upstream: web

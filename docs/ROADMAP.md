@@ -33,11 +33,11 @@ _Learn: Hop-by-hop headers, X-Forwarded-For/Proto, atomic config swap_
 
 _Learn: Why pooling matters (TCP/TLS handshakes), LB algorithms, consistent hashing_
 
-- [ ] `feat(pool): per-upstream keep-alive connection pool with limits`
-- [ ] `feat(lb): round-robin and least-connections balancers`
-- [ ] `feat(lb): consistent-hash balancer for sticky routing`
-- [ ] `feat(health): active health checks with eject and re-admit`
-- [ ] `test: balancer distribution tests`
+- [x] `feat(pool): per-upstream keep-alive connection pool with limits`
+- [x] `feat(lb): round-robin and least-connections balancers`
+- [x] `feat(lb): consistent-hash balancer for sticky routing`
+- [x] `feat(health): active health checks with eject and re-admit`
+- [x] `test: balancer distribution tests`
 
 ## Day 5: Resilience patterns
 

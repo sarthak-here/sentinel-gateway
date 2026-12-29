@@ -68,14 +68,21 @@ Current stage: an HTTP/1.1 reverse proxy on h11 with:
 
 - **Routing** by exact or wildcard host and path prefix (most specific wins), optional
   prefix stripping, and 400 for dot-segment paths (`/public/../admin`) that could bypass routes.
+- **Load balancing** per upstream: round-robin, least-connections, or consistent hashing on
+  client IP, path or a header (256 virtual nodes; removing a target moves only its keys).
+- **Active health checks**: targets are ejected after N failed probes and re-admitted after
+  M passes; 503 when no healthy target is left.
+- **Connection pooling** per target with in-use and idle limits, idle expiry, and a single
+  safe retry when a reused connection turns out stale (idempotent requests without a body only).
 - **Header hygiene**: hop-by-hop headers removed in both directions; `X-Forwarded-For/Proto/Host`
   and `Via` added; client-supplied `X-Forwarded-*` discarded unless `--trust-forwarded`.
 - **Hot reload**: immutable config swapped atomically. In-flight requests keep their snapshot,
-  and invalid configs are rejected while the old one stays live.
+  invalid configs are rejected, and warm pools survive reloads.
 - **Streaming**: bodies streamed both ways, keep-alive, chunked, `Expect: 100-continue`, 431/413
   limits, and 502/504 on upstream failure.
 
-Connection pooling, load balancing and health checks come next (see the roadmap).
+See [`examples/gateway.yaml`](examples/gateway.yaml) for every option. Timeouts, retries with
+backoff, and circuit breakers come next (see the roadmap).
 
 ## Tech stack
 
@@ -103,7 +110,7 @@ Connection pooling, load balancing and health checks come next (see the roadmap)
 - [x] **Scaffold + raw asyncio TCP proxy**
 - [x] **HTTP/1.1 reverse proxy**
 - [x] **Routing + header hygiene + hot reload**
-- [ ] **Connection pool + load balancing + health checks**
+- [x] **Connection pool + load balancing + health checks**
 - [ ] **Resilience patterns**
 - [ ] **Security I: authentication**
 - [ ] **Security II: rate limiting + hardening**
