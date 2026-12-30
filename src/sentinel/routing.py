@@ -42,6 +42,14 @@ class HealthSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class BreakerSettings:
+    failure_threshold: int = 5  # consecutive failures that open the circuit
+    open_seconds: float = 10.0  # how long an open circuit rejects traffic
+    half_open_requests: int = 1  # probes allowed through after the cool-down
+    failure_statuses: tuple[int, ...] = (502, 503, 504)  # upstream answers that count as failures
+
+
+@dataclass(frozen=True, slots=True)
 class RetryPolicy:
     """Retries apply only to requests that are safe to send twice: idempotent
     methods with no body (a streamed body cannot be replayed)."""
@@ -62,6 +70,7 @@ class Upstream:
     hash_key: str = "client_ip"  # consistent_hash only: client_ip | path | header:<Name>
     health: HealthSettings | None = None  # None: no active checks, always eligible
     retry_budget: float = 0.2  # retries may add at most this fraction of extra load
+    circuit_breaker: BreakerSettings | None = None  # None: no breaker
 
 
 @dataclass(frozen=True, slots=True)

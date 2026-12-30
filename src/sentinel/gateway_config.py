@@ -31,6 +31,7 @@ import yaml
 from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
 from sentinel.routing import (
+    BreakerSettings,
     HealthSettings,
     PoolSettings,
     RetryPolicy,
@@ -170,7 +171,15 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
     spec = _mapping(spec, where)
     _no_unknown_keys(
         spec,
-        {"targets", "pool", "balancer", "hash_key", "health_check", "retry_budget"},
+        {
+            "targets",
+            "pool",
+            "balancer",
+            "hash_key",
+            "health_check",
+            "retry_budget",
+            "circuit_breaker",
+        },
         where,
     )
     raw_targets = spec.get("targets")
@@ -205,7 +214,32 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
             if "retry_budget" in spec
             else 0.2
         ),
+        circuit_breaker=_parse_breaker(spec, f"{where}.circuit_breaker"),
     )
+
+
+def _parse_breaker(upstream_spec: dict[Any, Any], where: str) -> BreakerSettings | None:
+    if "circuit_breaker" not in upstream_spec:
+        return None
+    raw = upstream_spec["circuit_breaker"]
+    spec = _mapping({} if raw is None else raw, where)
+    _no_unknown_keys(spec, set(BreakerSettings.__dataclass_fields__), where)
+    values: dict[str, Any] = {}
+    for key in ("failure_threshold", "half_open_requests"):
+        if key in spec:
+            values[key] = _number(spec[key], f"{where}.{key}", integer=True, minimum=1)
+    if "open_seconds" in spec:
+        values["open_seconds"] = _number(
+            spec["open_seconds"], f"{where}.open_seconds", integer=False, minimum=0.001
+        )
+    if "failure_statuses" in spec:
+        statuses = spec["failure_statuses"]
+        if not isinstance(statuses, list) or not all(
+            isinstance(s, int) and 500 <= s <= 599 for s in statuses
+        ):
+            raise ConfigError(f"{where}.failure_statuses: must be a list of 5xx status codes")
+        values["failure_statuses"] = tuple(statuses)
+    return BreakerSettings(**values)
 
 
 def _parse_health(upstream_spec: dict[Any, Any], where: str) -> HealthSettings | None:

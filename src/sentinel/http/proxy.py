@@ -10,6 +10,7 @@ from http import HTTPStatus
 
 import h11
 
+from sentinel.breaker import Ticket
 from sentinel.config import Settings
 from sentinel.gateway_config import ConfigHolder, GatewayConfig
 from sentinel.http.headers import (
@@ -167,7 +168,7 @@ class HttpProxy:
             if state is None:
                 if last is None:
                     await self._reject(
-                        client, 503, f"no healthy target for {plan.route.upstream!r}"
+                        client, 503, f"no available target for {plan.route.upstream!r}"
                     )
                     return False
                 break
@@ -257,6 +258,24 @@ class HttpProxy:
         case is retried once on a fresh connection to the same target, without
         counting as a retry, when the request is safe to send twice.
         """
+        ticket = state.begin()  # reports this attempt's outcome to the circuit breaker
+        try:
+            return await self._attempt_with(
+                client, plan, state, deadline, ticket=ticket, may_retry=may_retry
+            )
+        finally:
+            ticket.neutral()  # no-op if an outcome was already reported
+
+    async def _attempt_with(
+        self,
+        client: H11Stream,
+        plan: _Plan,
+        state: TargetState,
+        deadline: float,
+        *,
+        ticket: Ticket,
+        may_retry: bool,
+    ) -> bool | _Retry:
         loop = asyncio.get_running_loop()
         per_try = plan.route.retries.per_try_timeout
         try_deadline = min(deadline, loop.time() + per_try) if per_try else deadline
@@ -264,9 +283,10 @@ class HttpProxy:
             try:
                 async with asyncio.timeout_at(try_deadline):  # pool wait + connect
                     conn = await state.pool.acquire(fresh=fresh)
-            except PoolTimeoutError as exc:
+            except PoolTimeoutError as exc:  # our own limit, not the target's fault
                 return await self._fail(client, 503, str(exc), may_retry)
             except (OSError, TimeoutError) as exc:
+                ticket.failure()
                 if loop.time() >= deadline:
                     return await self._fail(client, 504, "request deadline exceeded", False)
                 if loop.time() >= try_deadline:
@@ -279,6 +299,7 @@ class HttpProxy:
                     conn.stream,
                     self._outgoing(plan, state, deadline - loop.time()),
                     plan,
+                    ticket,
                     try_deadline=try_deadline,
                     deadline=deadline,
                     stale_ok=plan.retry_safe and conn.reused and not fresh,
@@ -298,6 +319,7 @@ class HttpProxy:
         upstream: H11Stream,
         outgoing: h11.Request,
         plan: _Plan,
+        ticket: Ticket,
         *,
         try_deadline: float,
         deadline: float,
@@ -308,15 +330,18 @@ class HttpProxy:
             await self._send_request(client, upstream, outgoing)
             response = await self._read_response_head(upstream, try_deadline)
         except _UpstreamIOError as exc:
-            if stale_ok:
+            if stale_ok:  # an idle connection went stale; says nothing about the target
                 raise _StaleConnectionError from exc
+            ticket.failure()
             return await self._fail(client, exc.status, str(exc), may_retry)
         except _DeadlineError:
+            ticket.failure()
             if asyncio.get_running_loop().time() >= deadline:
                 return await self._fail(client, 504, "request deadline exceeded", False)
             return await self._fail(client, 504, "per-try timeout", may_retry)
         except _RejectError as exc:  # client-side problem (400/408/413): never retried
             return await self._fail(client, exc.status, str(exc), False)
+        ticket.response(response.status_code)
         if may_retry and response.status_code in plan.route.retries.on_status:
             return _Retry(response.status_code, f"upstream answered {response.status_code}")
         await client.send(

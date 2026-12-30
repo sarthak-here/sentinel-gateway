@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from sentinel.balancer import Balancer, make_balancer
+from sentinel.breaker import CircuitBreaker, Ticket
 from sentinel.config import Settings
 from sentinel.gateway_config import GatewayConfig
 from sentinel.health import probe
@@ -34,6 +35,7 @@ class TargetState:
     # acquired), so a burst of simultaneous picks already sees each other.
     in_flight: int = 0
     healthy: bool = True  # optimistic until active checks say otherwise
+    breaker: CircuitBreaker | None = None
     _passes: int = 0
     _failures: int = 0
 
@@ -54,6 +56,12 @@ class TargetState:
                 self.healthy = False
                 return True
         return False
+
+    def available(self) -> bool:
+        return self.healthy and (self.breaker is None or self.breaker.allows())
+
+    def begin(self) -> Ticket:
+        return self.breaker.begin() if self.breaker else Ticket(None)
 
     @contextmanager
     def track(self) -> Iterator[None]:
@@ -102,6 +110,12 @@ class UpstreamRegistry:
                         max_header_bytes=self._s.max_header_bytes,
                     ),
                 )
+        for (name, _), state in self._states.items():
+            settings = config.upstreams[name].circuit_breaker
+            if settings is None:
+                state.breaker = None
+            elif state.breaker is None or state.breaker.settings != settings:
+                state.breaker = CircuitBreaker(settings, name=f"{name}/{state.target}")
         self._restart_health_checks(config)
         previous = self._upstreams
         self._upstreams = {}
@@ -121,14 +135,15 @@ class UpstreamRegistry:
     def pick(
         self, upstream: str, key: bytes | None = None, avoid: frozenset[Target] = frozenset()
     ) -> TargetState | None:
-        """Pick a healthy target. Retries pass the targets already tried in
-        ``avoid``; they are only reused when nothing else is left."""
+        """Pick a healthy target whose circuit is not open. Retries pass the
+        targets already tried in ``avoid``; they are only reused when nothing
+        else is left."""
         runtime = self._upstreams.get(upstream)
         if runtime is None:  # removed by a reload after the request took its snapshot
             return None
-        healthy = [s for s in runtime.states if s.healthy]
-        fresh = [s for s in healthy if s.target not in avoid]
-        candidates = fresh or healthy
+        usable = [s for s in runtime.states if s.available()]
+        fresh = [s for s in usable if s.target not in avoid]
+        candidates = fresh or usable
         if not candidates:
             return None
         return runtime.balancer.pick(candidates, key)
