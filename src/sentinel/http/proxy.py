@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from dataclasses import dataclass
 from http import HTTPStatus
 
 import h11
@@ -21,7 +22,8 @@ from sentinel.http.limits import BodyCounter, BodyTooLargeError, check_declared_
 from sentinel.http.stream import H11Stream
 from sentinel.pool import PoolTimeoutError
 from sentinel.registry import TargetState, UpstreamRegistry
-from sentinel.routing import BadTargetError, normalize_host, request_path
+from sentinel.resilience import backoff_delay
+from sentinel.routing import BadTargetError, Route, Target, normalize_host, request_path
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +43,24 @@ class _UpstreamIOError(_RejectError):
 class _DeadlineError(_RejectError):
     def __init__(self) -> None:
         super().__init__(504, "request deadline exceeded")
+
+
+@dataclass(frozen=True, slots=True)
+class _Retry:
+    """An attempt failed before anything reached the client; another try may follow."""
+
+    status: int  # what the client gets if no further try happens
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    request: h11.Request
+    client_ip: str
+    route: Route
+    key: bytes | None  # consistent-hash key
+    budget: float  # seconds until the deadline
+    retry_safe: bool  # idempotent and bodyless: may be sent more than once
 
 
 class _StaleConnectionError(Exception):
@@ -120,25 +140,58 @@ class HttpProxy:
 
     async def _exchange(self, client: H11Stream, request: h11.Request, client_ip: str) -> bool:
         """Proxy one request/response. Returns True if it completed cleanly."""
-        resolved = await self._resolve(client, request, client_ip)
-        if resolved is None:
+        plan = await self._resolve(client, request, client_ip)
+        if plan is None:
             return False
-        state, outgoing, budget = resolved
-        deadline = asyncio.get_running_loop().time() + budget
         if client.conn.they_are_waiting_for_100_continue:
             # The client holds its body until we say go. We have already accepted
             # the head (size limits passed), so tell it to send the body.
             await client.send(h11.InformationalResponse(status_code=100, headers=[]))
-        retry_safe = request.method in _IDEMPOTENT and not _has_body(request)
-        with state.track():
-            return await self._via_pool(
-                client, state, outgoing, deadline=deadline, retry_safe=retry_safe
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + plan.budget
+        policy = plan.route.retries
+        budget = self._registry.retry_budget(plan.route.upstream)
+        if budget is not None:
+            budget.on_request()
+
+        tried: set[Target] = set()
+        last: _Retry | None = None
+        for attempt in range(1 + policy.attempts):
+            if attempt:
+                delay = backoff_delay(attempt, policy)
+                if loop.time() + delay >= deadline or budget is None or not budget.spend():
+                    break
+                await asyncio.sleep(delay)
+            state = self._registry.pick(plan.route.upstream, plan.key, frozenset(tried))
+            if state is None:
+                if last is None:
+                    await self._reject(
+                        client, 503, f"no healthy target for {plan.route.upstream!r}"
+                    )
+                    return False
+                break
+            tried.add(state.target)
+            may_retry = (
+                plan.retry_safe
+                and attempt < policy.attempts
+                and budget is not None
+                and budget.can_retry()
             )
+            with state.track():
+                outcome = await self._attempt(client, plan, state, deadline, may_retry=may_retry)
+            if not isinstance(outcome, _Retry):
+                return outcome
+            log.info("attempt %d to %s failed: %s", attempt + 1, state.target, outcome.detail)
+            last = outcome
+        assert last is not None
+        await self._reject(client, last.status, last.detail)
+        return False
 
     async def _resolve(
         self, client: H11Stream, request: h11.Request, client_ip: str
-    ) -> tuple[TargetState, h11.Request, float] | None:
-        """Validate, route and pick a target; on failure answer the client and return None."""
+    ) -> _Plan | None:
+        """Validate and route; on failure answer the client and return None."""
         try:
             check_declared_length(request.headers, self._s.max_body_bytes)
             path = request_path(request.target)
@@ -161,100 +214,111 @@ class HttpProxy:
             if upstream.balancer == "consistent_hash"
             else None
         )
-        state = self._registry.pick(route.upstream, key)
-        if state is None:
-            await self._reject(client, 503, f"no healthy target for {route.upstream!r}")
-            return None
-        outgoing = h11.Request(
-            method=request.method,
-            target=route.rewrite(request.target),
-            headers=upstream_request_headers(
-                request.headers,
-                client_ip=client_ip,
-                proto="http",
-                upstream_authority=state.target.authority,
-                trust_forwarded=self._s.trust_forwarded,
-            ),
-        )
         budget = route.timeout or self._s.upstream_timeout
         if (asked_ms := client_deadline_ms(request.headers)) is not None:
             budget = min(budget, asked_ms / 1000)
-        return state, outgoing, budget
+        return _Plan(
+            request=request,
+            client_ip=client_ip,
+            route=route,
+            key=key,
+            budget=budget,
+            retry_safe=request.method in _IDEMPOTENT and not _has_body(request),
+        )
 
-    async def _via_pool(
+    def _outgoing(self, plan: _Plan, state: TargetState, remaining: float) -> h11.Request:
+        headers = upstream_request_headers(
+            plan.request.headers,
+            client_ip=plan.client_ip,
+            proto="http",
+            upstream_authority=state.target.authority,
+            trust_forwarded=self._s.trust_forwarded,
+        )
+        return h11.Request(
+            method=plan.request.method,
+            target=plan.route.rewrite(plan.request.target),
+            headers=with_deadline(headers, remaining),
+        )
+
+    async def _attempt(
         self,
         client: H11Stream,
+        plan: _Plan,
         state: TargetState,
-        outgoing: h11.Request,
-        *,
         deadline: float,
-        retry_safe: bool,
-    ) -> bool:
-        """Send through a pooled connection.
+        *,
+        may_retry: bool,
+    ) -> bool | _Retry:
+        """One try against one target. Returns True/False when the request is
+        finished (answered or aborted), or _Retry when nothing has been sent to
+        the client yet and another try is allowed.
 
-        A pooled connection can die while idle (the upstream closed it). If that
-        is what failed, and the request is safe to send twice (idempotent, no
-        body to replay), retry once on a brand-new connection.
+        A pooled connection can die while idle (the upstream closed it). That
+        case is retried once on a fresh connection to the same target, without
+        counting as a retry, when the request is safe to send twice.
         """
         loop = asyncio.get_running_loop()
-        for attempt in (1, 2):
+        per_try = plan.route.retries.per_try_timeout
+        try_deadline = min(deadline, loop.time() + per_try) if per_try else deadline
+        for fresh in (False, True):
             try:
-                async with asyncio.timeout_at(deadline):  # pool wait + connect share the budget
-                    conn = await state.pool.acquire(fresh=attempt == 2)
+                async with asyncio.timeout_at(try_deadline):  # pool wait + connect
+                    conn = await state.pool.acquire(fresh=fresh)
             except PoolTimeoutError as exc:
-                await self._reject(client, 503, str(exc))
-                return False
+                return await self._fail(client, 503, str(exc), may_retry)
             except (OSError, TimeoutError) as exc:
                 if loop.time() >= deadline:
-                    await self._reject(client, 504, "request deadline exceeded")
-                    return False
-                log.warning("upstream %s connect failed: %r", state.target, exc)
-                await self._reject(client, 502, "upstream unavailable")
-                return False
+                    return await self._fail(client, 504, "request deadline exceeded", False)
+                if loop.time() >= try_deadline:
+                    return await self._fail(client, 504, "per-try timeout", may_retry)
+                return await self._fail(client, 502, f"connect failed: {exc!r}", may_retry)
             reusable = False
             try:
-                timed = h11.Request(
-                    method=outgoing.method,
-                    target=outgoing.target,
-                    headers=with_deadline(list(outgoing.headers), deadline - loop.time()),
-                )
-                ok = await self._forward(
+                outcome = await self._forward(
                     client,
                     conn.stream,
-                    timed,
+                    self._outgoing(plan, state, deadline - loop.time()),
+                    plan,
+                    try_deadline=try_deadline,
                     deadline=deadline,
-                    retry_ok=retry_safe and conn.reused,
+                    stale_ok=plan.retry_safe and conn.reused and not fresh,
+                    may_retry=may_retry,
                 )
-                reusable = ok and conn.stream.reusable()
-                return ok
+                reusable = outcome is True and conn.stream.reusable()
+                return outcome
             except _StaleConnectionError:
                 log.info("reused connection to %s was stale; retrying", state.target)
             finally:
                 state.pool.release(conn, reusable=reusable)
-        return False  # unreachable: the second attempt never raises _StaleConnectionError
+        raise AssertionError("unreachable: a fresh connection never raises _StaleConnectionError")
 
     async def _forward(
         self,
         client: H11Stream,
         upstream: H11Stream,
         outgoing: h11.Request,
+        plan: _Plan,
         *,
+        try_deadline: float,
         deadline: float,
-        retry_ok: bool,
-    ) -> bool:
+        stale_ok: bool,
+        may_retry: bool,
+    ) -> bool | _Retry:
         try:
             await self._send_request(client, upstream, outgoing)
-            response = await self._read_response_head(upstream, deadline)
+            response = await self._read_response_head(upstream, try_deadline)
         except _UpstreamIOError as exc:
-            if retry_ok:
+            if stale_ok:
                 raise _StaleConnectionError from exc
-            log.warning("rejecting: %s", exc)
-            await self._reject(client, exc.status, str(exc))
-            return False
-        except _RejectError as exc:
-            log.warning("rejecting: %s", exc)
-            await self._reject(client, exc.status, str(exc))
-            return False
+            return await self._fail(client, exc.status, str(exc), may_retry)
+        except _DeadlineError:
+            if asyncio.get_running_loop().time() >= deadline:
+                return await self._fail(client, 504, "request deadline exceeded", False)
+            return await self._fail(client, 504, "per-try timeout", may_retry)
+        except _RejectError as exc:  # client-side problem (400/408/413): never retried
+            return await self._fail(client, exc.status, str(exc), False)
+        if may_retry and response.status_code in plan.route.retries.on_status:
+            return _Retry(response.status_code, f"upstream answered {response.status_code}")
         await client.send(
             h11.Response(
                 status_code=response.status_code,
@@ -263,6 +327,15 @@ class HttpProxy:
             )
         )
         return await self._stream_response(client, upstream)
+
+    async def _fail(
+        self, client: H11Stream, status: int, detail: str, may_retry: bool
+    ) -> bool | _Retry:
+        if may_retry:
+            return _Retry(status, detail)
+        log.warning("rejecting: %s", detail)
+        await self._reject(client, status, detail)
+        return False
 
     async def _send_request(
         self, client: H11Stream, upstream: H11Stream, outgoing: h11.Request

@@ -18,6 +18,7 @@ from sentinel.config import Settings
 from sentinel.gateway_config import GatewayConfig
 from sentinel.health import probe
 from sentinel.pool import ConnectionPool
+from sentinel.resilience import RetryBudget
 from sentinel.routing import HealthSettings, Target, Upstream
 
 log = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ class _UpstreamRuntime:
     upstream: Upstream
     states: list[TargetState]
     balancer: Balancer
+    budget: RetryBudget
 
 
 class UpstreamRegistry:
@@ -106,21 +108,34 @@ class UpstreamRegistry:
         for name, upstream in config.upstreams.items():
             old = previous.get(name)
             # Keep the balancer (and its position) if the upstream did not change.
-            balancer = old.balancer if old and old.upstream == upstream else None
+            same = old is not None and old.upstream == upstream
             self._upstreams[name] = _UpstreamRuntime(
                 upstream,
                 [self._states[(name, t)] for t in upstream.targets],
-                balancer or make_balancer(upstream.balancer, upstream.targets),
+                old.balancer
+                if same and old
+                else make_balancer(upstream.balancer, upstream.targets),
+                old.budget if same and old else RetryBudget(upstream.retry_budget),
             )
 
-    def pick(self, upstream: str, key: bytes | None = None) -> TargetState | None:
+    def pick(
+        self, upstream: str, key: bytes | None = None, avoid: frozenset[Target] = frozenset()
+    ) -> TargetState | None:
+        """Pick a healthy target. Retries pass the targets already tried in
+        ``avoid``; they are only reused when nothing else is left."""
         runtime = self._upstreams.get(upstream)
         if runtime is None:  # removed by a reload after the request took its snapshot
             return None
         healthy = [s for s in runtime.states if s.healthy]
-        if not healthy:
+        fresh = [s for s in healthy if s.target not in avoid]
+        candidates = fresh or healthy
+        if not candidates:
             return None
-        return runtime.balancer.pick(healthy, key)
+        return runtime.balancer.pick(candidates, key)
+
+    def retry_budget(self, upstream: str) -> RetryBudget | None:
+        runtime = self._upstreams.get(upstream)
+        return runtime.budget if runtime else None
 
     def state(self, upstream: str, target: Target) -> TargetState:
         return self._states[(upstream, target)]

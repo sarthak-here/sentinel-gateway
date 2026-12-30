@@ -42,6 +42,18 @@ class HealthSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class RetryPolicy:
+    """Retries apply only to requests that are safe to send twice: idempotent
+    methods with no body (a streamed body cannot be replayed)."""
+
+    attempts: int = 0  # retries after the first try (0 = off)
+    on_status: tuple[int, ...] = (502, 503, 504)  # upstream statuses worth retrying
+    per_try_timeout: float | None = None  # cap one try so a hung target leaves time to retry
+    backoff_base: float = 0.025
+    backoff_max: float = 0.25
+
+
+@dataclass(frozen=True, slots=True)
 class Upstream:
     name: str
     targets: tuple[Target, ...]
@@ -49,6 +61,7 @@ class Upstream:
     balancer: str = "round_robin"  # round_robin | least_connections | consistent_hash
     hash_key: str = "client_ip"  # consistent_hash only: client_ip | path | header:<Name>
     health: HealthSettings | None = None  # None: no active checks, always eligible
+    retry_budget: float = 0.2  # retries may add at most this fraction of extra load
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +73,7 @@ class Route:
     # Total budget from receiving the request to receiving the upstream's response
     # head (pool wait + connect + upload + upstream think time). None: gateway default.
     timeout: float | None = None
+    retries: RetryPolicy = RetryPolicy()
 
     @property
     def _prefix(self) -> str:

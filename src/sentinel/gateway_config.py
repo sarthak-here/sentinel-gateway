@@ -30,7 +30,15 @@ import yaml
 
 from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
-from sentinel.routing import HealthSettings, PoolSettings, Route, Router, Target, Upstream
+from sentinel.routing import (
+    HealthSettings,
+    PoolSettings,
+    RetryPolicy,
+    Route,
+    Router,
+    Target,
+    Upstream,
+)
 
 log = logging.getLogger(__name__)
 
@@ -160,7 +168,11 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
     if not isinstance(name, str) or not name:
         raise ConfigError(f"{where}: name must be a non-empty string")
     spec = _mapping(spec, where)
-    _no_unknown_keys(spec, {"targets", "pool", "balancer", "hash_key", "health_check"}, where)
+    _no_unknown_keys(
+        spec,
+        {"targets", "pool", "balancer", "hash_key", "health_check", "retry_budget"},
+        where,
+    )
     raw_targets = spec.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
         raise ConfigError(f"{where}.targets: must be a non-empty list of HOST:PORT")
@@ -188,6 +200,11 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
         balancer=balancer,
         hash_key=hash_key,
         health=_parse_health(spec, f"{where}.health_check"),
+        retry_budget=(
+            _number(spec["retry_budget"], f"{where}.retry_budget", integer=False, minimum=0)
+            if "retry_budget" in spec
+            else 0.2
+        ),
     )
 
 
@@ -239,7 +256,9 @@ def _number(value: Any, where: str, *, integer: bool, minimum: float) -> Any:
 def _parse_route(index: int, spec: Any, upstreams: Mapping[str, Upstream]) -> Route:
     where = f"routes[{index}]"
     spec = _mapping(spec, where)
-    _no_unknown_keys(spec, {"upstream", "path_prefix", "host", "strip_prefix", "timeout"}, where)
+    _no_unknown_keys(
+        spec, {"upstream", "path_prefix", "host", "strip_prefix", "timeout", "retries"}, where
+    )
     upstream = spec.get("upstream")
     if upstream not in upstreams:
         raise ConfigError(f"{where}.upstream: unknown upstream {upstream!r}")
@@ -260,8 +279,34 @@ def _parse_route(index: int, spec: Any, upstreams: Mapping[str, Upstream]) -> Ro
     if timeout is not None:
         timeout = _number(timeout, f"{where}.timeout", integer=False, minimum=0.001)
     return Route(
-        upstream=upstream, path_prefix=prefix, host=host, strip_prefix=strip, timeout=timeout
+        upstream=upstream,
+        path_prefix=prefix,
+        host=host,
+        strip_prefix=strip,
+        timeout=timeout,
+        retries=_parse_retries(spec.get("retries"), f"{where}.retries"),
     )
+
+
+def _parse_retries(raw: Any, where: str) -> RetryPolicy:
+    if raw is None:
+        return RetryPolicy()
+    spec = _mapping(raw, where)
+    _no_unknown_keys(spec, set(RetryPolicy.__dataclass_fields__), where)
+    values: dict[str, Any] = {}
+    if "attempts" in spec:
+        values["attempts"] = _number(spec["attempts"], f"{where}.attempts", integer=True, minimum=0)
+    for key in ("per_try_timeout", "backoff_base", "backoff_max"):
+        if key in spec:
+            values[key] = _number(spec[key], f"{where}.{key}", integer=False, minimum=0.001)
+    if "on_status" in spec:
+        statuses = spec["on_status"]
+        if not isinstance(statuses, list) or not all(
+            isinstance(s, int) and 500 <= s <= 599 for s in statuses
+        ):
+            raise ConfigError(f"{where}.on_status: must be a list of 5xx status codes")
+        values["on_status"] = tuple(statuses)
+    return RetryPolicy(**values)
 
 
 def _mapping(value: Any, where: str) -> dict[Any, Any]:
