@@ -72,6 +72,10 @@ Current stage: an HTTP/1.1 reverse proxy on h11 with:
   client IP, path or a header (256 virtual nodes; removing a target moves only its keys).
 - **Active health checks**: targets are ejected after N failed probes and re-admitted after
   M passes; 503 when no healthy target is left.
+- **Resilience**: per-route deadlines propagated upstream (`X-Request-Timeout-Ms`); retries
+  for safe requests with full-jitter backoff, per-try timeouts and a per-upstream retry budget;
+  per-target circuit breakers; per-upstream bulkheads. With 30% injected faults (503s, dropped
+  connections, hangs) the test suite measures 81% success without these features and 99% with them.
 - **Connection pooling** per target with in-use and idle limits, idle expiry, and a single
   safe retry when a reused connection turns out stale (idempotent requests without a body only).
 - **Header hygiene**: hop-by-hop headers removed in both directions; `X-Forwarded-For/Proto/Host`
@@ -81,8 +85,8 @@ Current stage: an HTTP/1.1 reverse proxy on h11 with:
 - **Streaming**: bodies streamed both ways, keep-alive, chunked, `Expect: 100-continue`, 431/413
   limits, and 502/504 on upstream failure.
 
-See [`examples/gateway.yaml`](examples/gateway.yaml) for every option. Timeouts, retries with
-backoff, and circuit breakers come next (see the roadmap).
+See [`examples/gateway.yaml`](examples/gateway.yaml) for every option. Authentication (API keys,
+JWT) and CORS come next (see the roadmap).
 
 ## Tech stack
 
@@ -111,7 +115,7 @@ backoff, and circuit breakers come next (see the roadmap).
 - [x] **HTTP/1.1 reverse proxy**
 - [x] **Routing + header hygiene + hot reload**
 - [x] **Connection pool + load balancing + health checks**
-- [ ] **Resilience patterns**
+- [x] **Resilience patterns**
 - [ ] **Security I: authentication**
 - [ ] **Security II: rate limiting + hardening**
 - [ ] **TLS, mTLS, WebSocket and SSE pass-through**

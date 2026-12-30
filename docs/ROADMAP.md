@@ -43,11 +43,11 @@ _Learn: Why pooling matters (TCP/TLS handshakes), LB algorithms, consistent hash
 
 _Learn: Timeouts/deadlines, idempotency and retries, retry storms, circuit breaker states_
 
-- [ ] `feat(resilience): per-route timeouts and deadline propagation`
-- [ ] `feat(resilience): retries with exponential backoff and jitter for idempotent methods`
-- [ ] `feat(resilience): circuit breaker with closed/open/half-open states`
-- [ ] `feat(resilience): per-upstream bulkhead semaphores`
-- [ ] `test: fault-injection tests with a flaky upstream`
+- [x] `feat(resilience): per-route timeouts and deadline propagation`
+- [x] `feat(resilience): retries with exponential backoff and jitter for idempotent methods`
+- [x] `feat(resilience): circuit breaker with closed/open/half-open states`
+- [x] `feat(resilience): per-upstream bulkhead semaphores`
+- [x] `test: fault-injection tests with a flaky upstream`
 
 ## Day 6: Security I: authentication
 

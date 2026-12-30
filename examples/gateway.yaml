@@ -11,6 +11,11 @@ upstreams:
     pool:
       max_connections: 100   # in-use connections per target (503 when exhausted)
       max_idle: 16
+    circuit_breaker:         # 5 consecutive failures -> no traffic for 10 s, then 1 probe
+      failure_threshold: 5
+      open_seconds: 10
+    max_concurrent_requests: 200   # bulkhead: 503 at once beyond this, no queueing
+    retry_budget: 0.2              # retries add at most 20% extra load
   carts:
     targets: ["127.0.0.1:9003", "127.0.0.1:9004", "127.0.0.1:9005"]
     balancer: consistent_hash
@@ -24,6 +29,11 @@ routes:
     path_prefix: /users
     upstream: users
     strip_prefix: true
+    timeout: 3               # whole-request deadline; remaining ms sent as X-Request-Timeout-Ms
+    retries:                 # GET/HEAD/PUT/DELETE/OPTIONS without a body only
+      attempts: 2
+      per_try_timeout: 1
+      on_status: [502, 503, 504]
   # any *.example.com host, /carts/... -> carts service (path unchanged)
   - host: "*.example.com"
     path_prefix: /carts
