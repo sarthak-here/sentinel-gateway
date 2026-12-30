@@ -32,6 +32,9 @@ class Reply:
 
 RawHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 Route = Callable[[Seen], Reply]
+# Fault hook: return "drop" (close without answering), "hang" (never answer),
+# a Reply to send instead, or None to behave normally.
+Fault = Callable[[Seen], "str | Reply | None"]
 
 
 class FakeUpstream:
@@ -49,6 +52,7 @@ class FakeUpstream:
         self.raw: dict[str, RawHandler] = {}
         self.connections = 0  # TCP connections accepted
         self.drop_reused_requests = drop_reused_requests
+        self.fault: Fault | None = None
         self.server = Server(self._handle, shutdown_grace=0.5)
 
     @property
@@ -85,7 +89,16 @@ class FakeUpstream:
                 body=body,
             )
             self.seen.append(seen)
-            reply = self.routes.get(path, lambda s: Reply(body=b"ok"))(seen)
+            injected = self.fault(seen) if self.fault else None
+            if injected == "drop":
+                return
+            if injected == "hang":
+                await asyncio.sleep(3600)
+            reply = (
+                injected
+                if isinstance(injected, Reply)
+                else self.routes.get(path, lambda s: Reply(body=b"ok"))(seen)
+            )
             await self._send_reply(conn, writer, request, reply)
             if conn.our_state is not h11.DONE or conn.their_state is not h11.DONE:
                 return
