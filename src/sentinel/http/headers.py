@@ -29,6 +29,23 @@ FORWARDING = frozenset(
     {b"x-forwarded-for", b"x-forwarded-proto", b"x-forwarded-host", b"forwarded"}
 )
 VIA = b"1.1 sentinel"
+# Remaining deadline in milliseconds, sent upstream so it can give up on work
+# nobody will wait for (the idea behind gRPC's grpc-timeout header).
+TIMEOUT_HEADER = b"x-request-timeout-ms"
+
+
+def client_deadline_ms(headers: Iterable[tuple[bytes, bytes]]) -> int | None:
+    """A client may ask for a *shorter* deadline; it can never extend the route's."""
+    for name, value in headers:
+        if name == TIMEOUT_HEADER and value.isdigit():
+            return int(value)
+    return None
+
+
+def with_deadline(headers: Headers, remaining: float) -> Headers:
+    out = [(n, v) for n, v in headers if n != TIMEOUT_HEADER]
+    out.append((TIMEOUT_HEADER, str(max(1, int(remaining * 1000))).encode()))
+    return out
 
 
 def connection_tokens(headers: Iterable[tuple[bytes, bytes]]) -> set[bytes]:

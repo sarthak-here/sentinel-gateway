@@ -11,7 +11,12 @@ import h11
 
 from sentinel.config import Settings
 from sentinel.gateway_config import ConfigHolder, GatewayConfig
-from sentinel.http.headers import client_response_headers, upstream_request_headers
+from sentinel.http.headers import (
+    client_deadline_ms,
+    client_response_headers,
+    upstream_request_headers,
+    with_deadline,
+)
 from sentinel.http.limits import BodyCounter, BodyTooLargeError, check_declared_length
 from sentinel.http.stream import H11Stream
 from sentinel.pool import PoolTimeoutError
@@ -31,6 +36,11 @@ class _RejectError(Exception):
 
 class _UpstreamIOError(_RejectError):
     """The upstream connection failed before any response byte arrived."""
+
+
+class _DeadlineError(_RejectError):
+    def __init__(self) -> None:
+        super().__init__(504, "request deadline exceeded")
 
 
 class _StaleConnectionError(Exception):
@@ -113,18 +123,21 @@ class HttpProxy:
         resolved = await self._resolve(client, request, client_ip)
         if resolved is None:
             return False
-        state, outgoing = resolved
+        state, outgoing, budget = resolved
+        deadline = asyncio.get_running_loop().time() + budget
         if client.conn.they_are_waiting_for_100_continue:
             # The client holds its body until we say go. We have already accepted
             # the head (size limits passed), so tell it to send the body.
             await client.send(h11.InformationalResponse(status_code=100, headers=[]))
         retry_safe = request.method in _IDEMPOTENT and not _has_body(request)
         with state.track():
-            return await self._via_pool(client, state, outgoing, retry_safe=retry_safe)
+            return await self._via_pool(
+                client, state, outgoing, deadline=deadline, retry_safe=retry_safe
+            )
 
     async def _resolve(
         self, client: H11Stream, request: h11.Request, client_ip: str
-    ) -> tuple[TargetState, h11.Request] | None:
+    ) -> tuple[TargetState, h11.Request, float] | None:
         """Validate, route and pick a target; on failure answer the client and return None."""
         try:
             check_declared_length(request.headers, self._s.max_body_bytes)
@@ -163,10 +176,19 @@ class HttpProxy:
                 trust_forwarded=self._s.trust_forwarded,
             ),
         )
-        return state, outgoing
+        budget = route.timeout or self._s.upstream_timeout
+        if (asked_ms := client_deadline_ms(request.headers)) is not None:
+            budget = min(budget, asked_ms / 1000)
+        return state, outgoing, budget
 
     async def _via_pool(
-        self, client: H11Stream, state: TargetState, outgoing: h11.Request, *, retry_safe: bool
+        self,
+        client: H11Stream,
+        state: TargetState,
+        outgoing: h11.Request,
+        *,
+        deadline: float,
+        retry_safe: bool,
     ) -> bool:
         """Send through a pooled connection.
 
@@ -174,20 +196,34 @@ class HttpProxy:
         is what failed, and the request is safe to send twice (idempotent, no
         body to replay), retry once on a brand-new connection.
         """
+        loop = asyncio.get_running_loop()
         for attempt in (1, 2):
             try:
-                conn = await state.pool.acquire(fresh=attempt == 2)
+                async with asyncio.timeout_at(deadline):  # pool wait + connect share the budget
+                    conn = await state.pool.acquire(fresh=attempt == 2)
             except PoolTimeoutError as exc:
                 await self._reject(client, 503, str(exc))
                 return False
             except (OSError, TimeoutError) as exc:
+                if loop.time() >= deadline:
+                    await self._reject(client, 504, "request deadline exceeded")
+                    return False
                 log.warning("upstream %s connect failed: %r", state.target, exc)
                 await self._reject(client, 502, "upstream unavailable")
                 return False
             reusable = False
             try:
+                timed = h11.Request(
+                    method=outgoing.method,
+                    target=outgoing.target,
+                    headers=with_deadline(list(outgoing.headers), deadline - loop.time()),
+                )
                 ok = await self._forward(
-                    client, conn.stream, outgoing, retry_ok=retry_safe and conn.reused
+                    client,
+                    conn.stream,
+                    timed,
+                    deadline=deadline,
+                    retry_ok=retry_safe and conn.reused,
                 )
                 reusable = ok and conn.stream.reusable()
                 return ok
@@ -198,11 +234,17 @@ class HttpProxy:
         return False  # unreachable: the second attempt never raises _StaleConnectionError
 
     async def _forward(
-        self, client: H11Stream, upstream: H11Stream, outgoing: h11.Request, *, retry_ok: bool
+        self,
+        client: H11Stream,
+        upstream: H11Stream,
+        outgoing: h11.Request,
+        *,
+        deadline: float,
+        retry_ok: bool,
     ) -> bool:
         try:
             await self._send_request(client, upstream, outgoing)
-            response = await self._read_response_head(upstream)
+            response = await self._read_response_head(upstream, deadline)
         except _UpstreamIOError as exc:
             if retry_ok:
                 raise _StaleConnectionError from exc
@@ -272,9 +314,9 @@ class HttpProxy:
             log.warning("aborting response mid-stream: %r", exc)
             return False
 
-    async def _read_response_head(self, upstream: H11Stream) -> h11.Response:
+    async def _read_response_head(self, upstream: H11Stream, deadline: float) -> h11.Response:
         try:
-            async with asyncio.timeout(self._s.upstream_timeout):
+            async with asyncio.timeout_at(deadline):
                 while True:
                     event = await upstream.next_event(None)
                     if isinstance(event, h11.Response):
@@ -283,7 +325,7 @@ class HttpProxy:
                         raise _UpstreamIOError(502, f"unexpected {event!r}")
                     # Interim 1xx responses are not forwarded yet.
         except TimeoutError:
-            raise _RejectError(504, "upstream response timeout") from None
+            raise _DeadlineError from None
         except (h11.RemoteProtocolError, OSError) as exc:
             raise _UpstreamIOError(502, f"bad upstream response: {exc!r}") from None
 

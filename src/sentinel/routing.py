@@ -57,6 +57,9 @@ class Route:
     path_prefix: str = "/"
     host: str | None = None  # exact ("api.example.com") or wildcard ("*.example.com")
     strip_prefix: bool = False
+    # Total budget from receiving the request to receiving the upstream's response
+    # head (pool wait + connect + upload + upstream think time). None: gateway default.
+    timeout: float | None = None
 
     @property
     def _prefix(self) -> str:

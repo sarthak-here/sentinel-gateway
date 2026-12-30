@@ -239,7 +239,7 @@ def _number(value: Any, where: str, *, integer: bool, minimum: float) -> Any:
 def _parse_route(index: int, spec: Any, upstreams: Mapping[str, Upstream]) -> Route:
     where = f"routes[{index}]"
     spec = _mapping(spec, where)
-    _no_unknown_keys(spec, {"upstream", "path_prefix", "host", "strip_prefix"}, where)
+    _no_unknown_keys(spec, {"upstream", "path_prefix", "host", "strip_prefix", "timeout"}, where)
     upstream = spec.get("upstream")
     if upstream not in upstreams:
         raise ConfigError(f"{where}.upstream: unknown upstream {upstream!r}")
@@ -256,7 +256,12 @@ def _parse_route(index: int, spec: Any, upstreams: Mapping[str, Upstream]) -> Ro
     strip = spec.get("strip_prefix", False)
     if not isinstance(strip, bool):
         raise ConfigError(f"{where}.strip_prefix: must be true or false")
-    return Route(upstream=upstream, path_prefix=prefix, host=host, strip_prefix=strip)
+    timeout = spec.get("timeout")
+    if timeout is not None:
+        timeout = _number(timeout, f"{where}.timeout", integer=False, minimum=0.001)
+    return Route(
+        upstream=upstream, path_prefix=prefix, host=host, strip_prefix=strip, timeout=timeout
+    )
 
 
 def _mapping(value: Any, where: str) -> dict[Any, Any]:

@@ -17,7 +17,7 @@ class Settings:
     buffer_size: int = 64 * 1024
     # HTTP
     mode: str = "http"  # "http" (L7) or "tcp" (L4)
-    upstream_timeout: float = 30.0  # wait for the upstream's response head
+    upstream_timeout: float = 30.0  # default per-request deadline (routes can override)
     keepalive_timeout: float = 15.0  # idle time allowed between requests on a connection
     max_header_bytes: int = 16 * 1024
     max_body_bytes: int = 10 * 1024 * 1024
