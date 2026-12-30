@@ -71,6 +71,9 @@ class Upstream:
     health: HealthSettings | None = None  # None: no active checks, always eligible
     retry_budget: float = 0.2  # retries may add at most this fraction of extra load
     circuit_breaker: BreakerSettings | None = None  # None: no breaker
+    # Bulkhead: cap on concurrent requests to this upstream across all targets.
+    # Excess requests get 503 at once rather than queueing behind a slow upstream.
+    max_concurrent_requests: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -78,6 +78,7 @@ class _UpstreamRuntime:
     states: list[TargetState]
     balancer: Balancer
     budget: RetryBudget
+    active: int = 0  # requests in progress across all targets (for the bulkhead)
 
 
 class UpstreamRegistry:
@@ -130,6 +131,8 @@ class UpstreamRegistry:
                 if same and old
                 else make_balancer(upstream.balancer, upstream.targets),
                 old.budget if same and old else RetryBudget(upstream.retry_budget),
+                # In-flight requests keep counting across a reload.
+                old.active if old else 0,
             )
 
     def pick(
@@ -147,6 +150,30 @@ class UpstreamRegistry:
         if not candidates:
             return None
         return runtime.balancer.pick(candidates, key)
+
+    @contextmanager
+    def bulkhead(self, upstream: str) -> Iterator[bool]:
+        """Yield True if the request may proceed under the upstream's concurrency cap.
+
+        Fail fast instead of queueing: a queue in front of a slow upstream just
+        moves the pile-up into the gateway, holding client connections and memory
+        that other upstreams' traffic needs.
+        """
+        runtime = self._upstreams.get(upstream)
+        limit = runtime.upstream.max_concurrent_requests if runtime else None
+        if runtime is None or limit is None:
+            yield True
+            return
+        if runtime.active >= limit:
+            yield False
+            return
+        runtime.active += 1
+        try:
+            yield True
+        finally:
+            # A reload may have replaced the runtime object; release on the current one.
+            current = self._upstreams.get(upstream, runtime)
+            current.active = max(0, current.active - 1)
 
     def retry_budget(self, upstream: str) -> RetryBudget | None:
         runtime = self._upstreams.get(upstream)

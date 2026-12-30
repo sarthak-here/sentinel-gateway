@@ -179,6 +179,7 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
             "health_check",
             "retry_budget",
             "circuit_breaker",
+            "max_concurrent_requests",
         },
         where,
     )
@@ -215,6 +216,16 @@ def _parse_upstream(name: Any, spec: Any) -> Upstream:
             else 0.2
         ),
         circuit_breaker=_parse_breaker(spec, f"{where}.circuit_breaker"),
+        max_concurrent_requests=(
+            _number(
+                spec["max_concurrent_requests"],
+                f"{where}.max_concurrent_requests",
+                integer=True,
+                minimum=1,
+            )
+            if "max_concurrent_requests" in spec
+            else None
+        ),
     )
 
 

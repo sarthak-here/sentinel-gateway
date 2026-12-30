@@ -149,6 +149,16 @@ class HttpProxy:
             # the head (size limits passed), so tell it to send the body.
             await client.send(h11.InformationalResponse(status_code=100, headers=[]))
 
+        with self._registry.bulkhead(plan.route.upstream) as admitted:
+            if not admitted:
+                await self._reject(
+                    client, 503, f"{plan.route.upstream!r} is at its concurrency limit"
+                )
+                return False
+            return await self._run(client, plan)
+
+    async def _run(self, client: H11Stream, plan: _Plan) -> bool:
+        """Attempt loop: try, and on a retryable failure back off and try another target."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + plan.budget
         policy = plan.route.retries
