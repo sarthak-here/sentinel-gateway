@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from http import HTTPStatus
 
@@ -14,6 +15,7 @@ from sentinel.auth import AuthError, AuthRegistry, Identity, with_identity
 from sentinel.breaker import Ticket
 from sentinel.config import Settings
 from sentinel.gateway_config import ConfigHolder, GatewayConfig
+from sentinel.http.cors import actual_request, is_preflight, preflight, replace_cors_headers
 from sentinel.http.headers import (
     client_deadline_ms,
     client_response_headers,
@@ -21,11 +23,19 @@ from sentinel.http.headers import (
     with_deadline,
 )
 from sentinel.http.limits import BodyCounter, BodyTooLargeError, check_declared_length
+from sentinel.http.security import secure_response_headers
 from sentinel.http.stream import H11Stream
 from sentinel.pool import PoolTimeoutError
 from sentinel.registry import TargetState, UpstreamRegistry
 from sentinel.resilience import backoff_delay
-from sentinel.routing import BadTargetError, Route, Target, normalize_host, request_path
+from sentinel.routing import (
+    BadTargetError,
+    CorsPolicy,
+    Route,
+    Target,
+    normalize_host,
+    request_path,
+)
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +74,8 @@ class _Plan:
     budget: float  # seconds until the deadline
     retry_safe: bool  # idempotent and bodyless: may be sent more than once
     identity: Identity | None = None  # set when the route requires auth
+    cors: list[tuple[bytes, bytes]] | None = None  # None: route has no CORS policy
+    security_headers: bool = True
 
 
 class _StaleConnectionError(Exception):
@@ -147,8 +159,8 @@ class HttpProxy:
     async def _exchange(self, client: H11Stream, request: h11.Request, client_ip: str) -> bool:
         """Proxy one request/response. Returns True if it completed cleanly."""
         plan = await self._resolve(client, request, client_ip)
-        if plan is None:
-            return False
+        if isinstance(plan, bool):  # already answered (error, or a CORS preflight)
+            return plan
         if client.conn.they_are_waiting_for_100_continue:
             # The client holds its body until we say go. We have already accepted
             # the head (size limits passed), so tell it to send the body.
@@ -206,24 +218,34 @@ class HttpProxy:
 
     async def _resolve(
         self, client: H11Stream, request: h11.Request, client_ip: str
-    ) -> _Plan | None:
-        """Validate and route; on failure answer the client and return None."""
+    ) -> _Plan | bool:
+        """Validate and route. If the gateway answers the request itself (an error or
+        a CORS preflight), return whether the connection may be reused."""
+        client.error_headers = []
         try:
             check_declared_length(request.headers, self._s.max_body_bytes)
             path = request_path(request.target)
         except BodyTooLargeError as exc:
             await self._reject(client, exc.status_code, str(exc))
-            return None
+            return False
         except BadTargetError as exc:
             await self._reject(client, 400, str(exc))
-            return None
+            return False
 
         config = self._config.current  # one snapshot for the whole request
         host = normalize_host(next((v for n, v in request.headers if n == b"host"), None))
         route = config.router.match(host, path)
         if route is None:
             await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
-            return None
+            return False
+        cors = None
+        if route.cors is not None:
+            if is_preflight(request.method, request.headers):
+                # Answered here, before auth: browsers never send credentials on
+                # a preflight, so requiring them would break every CORS call.
+                return await self._preflight(client, route.cors, request)
+            cors = actual_request(route.cors, request.headers)
+            client.error_headers = cors
         upstream = config.upstreams[route.upstream]
         key = (
             _hash_key(upstream.hash_key, request, client_ip, path)
@@ -237,7 +259,7 @@ class HttpProxy:
                 identity = await self._auth.get(route.auth).authenticate(request.headers)
             except AuthError as exc:
                 await self._reject(client, exc.status, str(exc), headers=exc.headers())
-                return None
+                return False
         budget = route.timeout or self._s.upstream_timeout
         if (asked_ms := client_deadline_ms(request.headers)) is not None:
             budget = min(budget, asked_ms / 1000)
@@ -249,7 +271,26 @@ class HttpProxy:
             budget=budget,
             retry_safe=request.method in _IDEMPOTENT and not _has_body(request),
             identity=identity,
+            cors=cors,
+            security_headers=config.security_headers,
         )
+
+    async def _preflight(self, client: H11Stream, policy: CorsPolicy, request: h11.Request) -> bool:
+        if _has_body(request):
+            await self._reject(client, 400, "CORS preflight must not have a body")
+            return False
+        try:
+            await client.next_event(self._s.idle_timeout)  # EndOfMessage
+        except (h11.RemoteProtocolError, TimeoutError, OSError):
+            return False
+        decision = preflight(policy, request.headers)
+        if not decision.allowed:
+            log.info("CORS preflight refused for origin %r", dict(request.headers).get(b"origin"))
+        await client.send(
+            h11.Response(status_code=204 if decision.allowed else 403, headers=decision.headers),
+            h11.EndOfMessage(),
+        )
+        return True
 
     def _outgoing(self, plan: _Plan, state: TargetState, remaining: float) -> h11.Request:
         headers = upstream_request_headers(
@@ -371,11 +412,23 @@ class HttpProxy:
         await client.send(
             h11.Response(
                 status_code=response.status_code,
-                headers=client_response_headers(response.headers),
+                headers=self._response_headers(response.headers, plan),
                 reason=response.reason,
             )
         )
         return await self._stream_response(client, upstream)
+
+    @staticmethod
+    def _response_headers(
+        headers: Iterable[tuple[bytes, bytes]], plan: _Plan
+    ) -> list[tuple[bytes, bytes]]:
+        """Response head for the client: hop-by-hop removed, then edge policies."""
+        out = client_response_headers(headers)
+        if plan.cors is not None:
+            out = replace_cors_headers(out, plan.cors)
+        if plan.security_headers:
+            out = secure_response_headers(out)
+        return out
 
     async def _fail(
         self, client: H11Stream, status: int, detail: str, may_retry: bool
@@ -471,6 +524,7 @@ class HttpProxy:
                         (b"content-length", str(len(body)).encode()),
                         (b"connection", b"close"),
                         *(headers or ()),
+                        *client.error_headers,
                     ],
                 ),
                 h11.Data(data=body),

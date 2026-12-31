@@ -35,6 +35,7 @@ from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
 from sentinel.routing import (
     BreakerSettings,
+    CorsPolicy,
     HealthSettings,
     PoolSettings,
     RetryPolicy,
@@ -56,6 +57,7 @@ class GatewayConfig:
     upstreams: Mapping[str, Upstream]
     routes: tuple[Route, ...]
     auth: Mapping[str, AuthSettings] = field(default_factory=dict)
+    security_headers: bool = True
     router: Router = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -154,7 +156,10 @@ def load_config(path: str | Path) -> GatewayConfig:
 
 def parse_config(raw: Any) -> GatewayConfig:
     doc = _mapping(raw, "config")
-    _no_unknown_keys(doc, {"upstreams", "routes", "auth"}, "config")
+    _no_unknown_keys(doc, {"upstreams", "routes", "auth", "security_headers"}, "config")
+    security_headers = doc.get("security_headers", True)
+    if not isinstance(security_headers, bool):
+        raise ConfigError("security_headers: must be true or false")
     upstreams = {
         name: _parse_upstream(name, spec)
         for name, spec in _mapping(doc.get("upstreams"), "upstreams").items()
@@ -169,7 +174,7 @@ def parse_config(raw: Any) -> GatewayConfig:
         for name, spec in _mapping(doc.get("auth") or {}, "auth").items()
     }
     routes = tuple(_parse_route(i, spec, upstreams, auth) for i, spec in enumerate(raw_routes))
-    return GatewayConfig(upstreams, routes, auth)
+    return GatewayConfig(upstreams, routes, auth, security_headers)
 
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
@@ -405,7 +410,7 @@ def _parse_route(
     spec = _mapping(spec, where)
     _no_unknown_keys(
         spec,
-        {"upstream", "path_prefix", "host", "strip_prefix", "timeout", "retries", "auth"},
+        {"upstream", "path_prefix", "host", "strip_prefix", "timeout", "retries", "auth", "cors"},
         where,
     )
     provider = spec.get("auth")
@@ -438,7 +443,58 @@ def _parse_route(
         timeout=timeout,
         retries=_parse_retries(spec.get("retries"), f"{where}.retries"),
         auth=provider,
+        cors=_parse_cors(spec["cors"], f"{where}.cors") if "cors" in spec else None,
     )
+
+
+_ORIGIN = re.compile(r"https?://[a-z0-9.-]+(:\d{1,5})?")
+_METHOD = re.compile(r"[A-Z]+")
+
+
+def _string_list(spec: dict[Any, Any], key: str, where: str, pattern: re.Pattern[str]) -> Any:
+    values = spec[key]
+    if not isinstance(values, list) or not all(
+        isinstance(v, str) and pattern.fullmatch(v) for v in values
+    ):
+        raise ConfigError(f"{where}.{key}: invalid list entry")
+    return tuple(values)
+
+
+def _parse_cors(raw: Any, where: str) -> CorsPolicy:
+    spec = _mapping(raw, where)
+    _no_unknown_keys(spec, set(CorsPolicy.__dataclass_fields__), where)
+    if "allow_origins" not in spec:
+        raise ConfigError(f"{where}.allow_origins: required (list of origins, or ['*'])")
+    any_origin = spec["allow_origins"] == ["*"]
+    values: dict[str, Any] = {
+        "allow_origins": ("*",)
+        if any_origin
+        else _string_list(spec, "allow_origins", where, _ORIGIN)
+    }
+    if not values["allow_origins"]:
+        raise ConfigError(f"{where}.allow_origins: must not be empty")
+    if "allow_methods" in spec:
+        values["allow_methods"] = _string_list(spec, "allow_methods", where, _METHOD)
+    for key in ("allow_headers", "expose_headers"):
+        if key in spec:
+            names = spec[key]
+            star = key == "allow_headers" and names == ["*"]
+            values[key] = (
+                ("*",)
+                if star
+                else tuple(h.lower() for h in _string_list(spec, key, where, _HEADER_NAME))
+            )
+    if "allow_credentials" in spec:
+        if not isinstance(spec["allow_credentials"], bool):
+            raise ConfigError(f"{where}.allow_credentials: must be true or false")
+        values["allow_credentials"] = spec["allow_credentials"]
+    if values.get("allow_credentials") and (any_origin or values.get("allow_headers") == ("*",)):
+        # Browsers refuse "*" with credentials, and reflecting any origin with
+        # credentials would let every website read your users' data.
+        raise ConfigError(f"{where}: allow_credentials cannot be combined with '*'")
+    if "max_age" in spec:
+        values["max_age"] = _number(spec["max_age"], f"{where}.max_age", integer=True, minimum=0)
+    return CorsPolicy(**values)
 
 
 def _parse_retries(raw: Any, where: str) -> RetryPolicy:

@@ -62,6 +62,22 @@ class RetryPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class CorsPolicy:
+    """Which browser origins may read responses from this route.
+
+    CORS is not access control: it tells *browsers* whether a page from another
+    origin may read the response. curl ignores it. Protect data with auth.
+    """
+
+    allow_origins: tuple[str, ...]  # "https://app.example.com", or "*" for any
+    allow_methods: tuple[str, ...] = ("GET", "HEAD", "POST")
+    allow_headers: tuple[str, ...] = ()  # lowercase; "*" = any (not with credentials)
+    expose_headers: tuple[str, ...] = ()
+    allow_credentials: bool = False  # cookies / Authorization from the browser
+    max_age: int = 600  # seconds the browser may cache a preflight answer
+
+
+@dataclass(frozen=True, slots=True)
 class Upstream:
     name: str
     targets: tuple[Target, ...]
@@ -87,6 +103,7 @@ class Route:
     timeout: float | None = None
     retries: RetryPolicy = RetryPolicy()
     auth: str | None = None  # name of a provider under the top-level "auth:" key
+    cors: CorsPolicy | None = None
 
     @property
     def _prefix(self) -> str:

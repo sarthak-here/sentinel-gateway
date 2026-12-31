@@ -46,6 +46,9 @@ class H11Stream:
         self._writer = writer
         self._read_size = read_size
         self._max_header_bytes = max_header_bytes
+        # Extra headers for gateway-generated errors on the current request (e.g.
+        # CORS, so browser code can read a 401 or 503 instead of a CORS failure).
+        self.error_headers: list[tuple[bytes, bytes]] = []
 
     async def next_event(self, read_timeout: float | None) -> h11.Event:
         """Return the next h11 event, reading from the socket as needed.
