@@ -11,7 +11,8 @@ from typing import Protocol
 
 from sentinel.auth.apikey import ApiKeyAuthenticator
 from sentinel.auth.base import AuthError, Identity, with_identity
-from sentinel.auth.models import AuthSettings
+from sentinel.auth.bearer import JwtAuthenticator
+from sentinel.auth.models import ApiKeySettings, AuthSettings
 
 __all__ = ["AuthError", "AuthRegistry", "Authenticator", "Identity", "with_identity"]
 
@@ -24,7 +25,9 @@ class Authenticator(Protocol):
 
 
 def make_authenticator(settings: AuthSettings) -> Authenticator:
-    return ApiKeyAuthenticator(settings)
+    if isinstance(settings, ApiKeySettings):
+        return ApiKeyAuthenticator(settings)
+    return JwtAuthenticator(settings)
 
 
 class AuthRegistry:

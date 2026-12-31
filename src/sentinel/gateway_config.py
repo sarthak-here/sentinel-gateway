@@ -26,10 +26,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
-from sentinel.auth.models import ApiKeySettings, AuthSettings
+from sentinel.auth.models import JWT_ALGORITHMS, ApiKeySettings, AuthSettings, JwtSettings
 from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
 from sentinel.routing import (
@@ -183,7 +184,51 @@ def _parse_auth(name: Any, spec: Any) -> AuthSettings:
     kind = spec.get("type")
     if kind == "api_key":
         return _parse_api_key(spec, where)
-    raise ConfigError(f"{where}.type: must be api_key")
+    if kind == "jwt":
+        return _parse_jwt(spec, where)
+    raise ConfigError(f"{where}.type: must be api_key or jwt")
+
+
+def _parse_jwt(spec: dict[Any, Any], where: str) -> JwtSettings:
+    fields = set(JwtSettings.__dataclass_fields__)
+    _no_unknown_keys(spec, fields | {"type"}, where)
+    for key in ("issuer", "audience"):
+        if not isinstance(spec.get(key), str) or not spec[key]:
+            raise ConfigError(f"{where}.{key}: required, non-empty string")
+    url, path = spec.get("jwks_url"), spec.get("jwks_file")
+    if (url is None) == (path is None):
+        raise ConfigError(f"{where}: set exactly one of jwks_url or jwks_file")
+    if url is not None:
+        parts = urlsplit(url) if isinstance(url, str) else None
+        local = parts is not None and parts.hostname in {"localhost", "127.0.0.1", "::1"}
+        if (
+            parts is None
+            or not parts.hostname
+            or not (parts.scheme == "https" or (parts.scheme == "http" and local))
+        ):
+            # Keys fetched over plain HTTP can be swapped by anyone on the path,
+            # who could then mint tokens for any user.
+            raise ConfigError(f"{where}.jwks_url: must be https:// (http only for localhost)")
+    if path is not None and (not isinstance(path, str) or not path):
+        raise ConfigError(f"{where}.jwks_file: must be a path")
+    values: dict[str, Any] = {k: spec[k] for k in ("issuer", "audience") if k in spec}
+    values |= {"jwks_url": url, "jwks_file": path}
+    if "algorithms" in spec:
+        algs = spec["algorithms"]
+        if not isinstance(algs, list) or not algs or not set(algs) <= JWT_ALGORITHMS:
+            raise ConfigError(
+                f"{where}.algorithms: non-empty list from {sorted(JWT_ALGORITHMS)} "
+                "(HS* is refused: it enables algorithm-confusion attacks)"
+            )
+        values["algorithms"] = tuple(algs)
+    for key in ("leeway", "cache_ttl", "refresh_min_interval"):
+        if key in spec:
+            values[key] = _number(spec[key], f"{where}.{key}", integer=False, minimum=0)
+    if "forward_token" in spec:
+        if not isinstance(spec["forward_token"], bool):
+            raise ConfigError(f"{where}.forward_token: must be true or false")
+        values["forward_token"] = spec["forward_token"]
+    return JwtSettings(**values)
 
 
 def _parse_api_key(spec: dict[Any, Any], where: str) -> ApiKeySettings:
