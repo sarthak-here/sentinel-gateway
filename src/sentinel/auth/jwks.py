@@ -21,7 +21,6 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,12 +32,6 @@ log = logging.getLogger(__name__)
 MAX_JWKS_BYTES = 1 << 20
 
 Fetcher = Callable[[], Awaitable[bytes]]
-
-
-@dataclass(frozen=True, slots=True)
-class SigningKey:
-    jwk: jwt.PyJWK
-    alg: str | None  # the JWK's own "alg", if it declares one
 
 
 class JwksError(Exception):
@@ -69,7 +62,7 @@ def file_fetcher(path: str) -> Fetcher:
     return fetch
 
 
-def parse_jwks(raw: bytes) -> dict[str, SigningKey]:
+def parse_jwks(raw: bytes) -> dict[str, jwt.PyJWK]:
     try:
         doc: Any = json.loads(raw)
     except ValueError as exc:
@@ -77,7 +70,7 @@ def parse_jwks(raw: bytes) -> dict[str, SigningKey]:
     entries = doc.get("keys") if isinstance(doc, dict) else None
     if not isinstance(entries, list):
         raise JwksError('JWKS must be an object with a "keys" list')
-    keys: dict[str, SigningKey] = {}
+    keys: dict[str, jwt.PyJWK] = {}
     for entry in entries:
         if not isinstance(entry, dict) or entry.get("use", "sig") != "sig":
             continue
@@ -89,7 +82,7 @@ def parse_jwks(raw: bytes) -> dict[str, SigningKey]:
         except jwt.PyJWTError as exc:
             log.warning("skipping unusable JWK %r: %s", kid, exc)
             continue
-        keys[kid] = SigningKey(jwk, entry.get("alg"))
+        keys[kid] = jwk
     if not keys:
         raise JwksError("JWKS contains no usable signing keys")
     return keys
@@ -108,14 +101,14 @@ class JwksCache:
         self._ttl = ttl
         self._min_interval = refresh_min_interval
         self._clock = clock
-        self._keys: dict[str, SigningKey] = {}
+        self._keys: dict[str, jwt.PyJWK] = {}
         self._fetched_at: float | None = None  # last successful fetch
         self._attempted_at: float | None = None  # last fetch attempt
         self._lock = asyncio.Lock()
         self._generation = 0  # bumped when a fetch *finishes* (success or failure)
         self.fetches = 0  # attempts, for tests and metrics
 
-    async def get(self, kid: str) -> SigningKey | None:
+    async def get(self, kid: str) -> jwt.PyJWK | None:
         now = self._clock()
         stale = self._fetched_at is None or now - self._fetched_at >= self._ttl
         if stale or kid not in self._keys:

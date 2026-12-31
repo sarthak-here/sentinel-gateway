@@ -62,9 +62,7 @@ class JwtAuthenticator:
         key = await self.keys.get(kid)
         if key is None:
             raise _invalid(f"unknown signing key {kid!r}")
-        if key.alg is not None and key.alg != alg:
-            raise _invalid(f"key {kid!r} is for {key.alg}, token says {alg}")
-        claims = self._decode(token, key.jwk, alg)
+        claims = self._decode(token, key, alg)
         sub = claims["sub"]
         if not isinstance(sub, str) or not sub:
             raise _invalid("sub must be a non-empty string")
@@ -74,6 +72,9 @@ class JwtAuthenticator:
     def _decode(self, token: str, key: jwt.PyJWK, alg: str) -> dict[str, Any]:
         s = self.settings
         try:
+            # Pass the PyJWK itself, not its raw key: PyJWT then verifies with the
+            # algorithm the JWK is bound to and refuses a token claiming another
+            # one (RFC 8725 3.1). With a raw key, an RS256 key would verify PS256.
             return jwt.decode(
                 token,
                 key=key,

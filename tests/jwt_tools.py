@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import time
 from collections.abc import AsyncIterator
@@ -10,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import jwt
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
@@ -84,3 +88,27 @@ def claims(**overrides: Any) -> dict[str, Any]:
 
 def mint(key: SigningKey, **overrides: Any) -> str:
     return jwt.encode(claims(**overrides), key.private, algorithm=key.alg, headers={"kid": key.kid})
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def forge(header: dict[str, Any], payload: dict[str, Any], signature: bytes = b"") -> str:
+    """Build a token by hand (no library guard rails), as an attacker would."""
+    head = b64url(json.dumps(header).encode())
+    body = b64url(json.dumps(payload).encode())
+    return f"{head}.{body}.{b64url(signature)}"
+
+
+def forge_hs256_with_public_key(key: SigningKey, **overrides: Any) -> str:
+    """Algorithm confusion: HMAC-sign with the RSA *public* key (which is public)
+    as the secret. A verifier that lets the token pick its algorithm and passes
+    the same key to HMAC would accept this."""
+    public_pem = key.private.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    head = b64url(json.dumps({"alg": "HS256", "typ": "JWT", "kid": key.kid}).encode())
+    body = b64url(json.dumps(claims(**overrides)).encode())
+    mac = hmac.new(public_pem, f"{head}.{body}".encode(), hashlib.sha256).digest()
+    return f"{head}.{body}.{b64url(mac)}"
