@@ -7,16 +7,18 @@ license = "MIT"
 requires-python = ">=3.13"
 dependencies = [
     "h11>=0.16.0",
+    "httpx>=0.29.0",
+    "pyjwt[crypto]>=2.15.1",
     "pyyaml>=6.0.5",
     "uvloop>=0.21; sys_platform != 'win32'",
 ]
 
 [project.scripts]
 sentinel = "sentinel.cli:main"
+sentinel-keygen = "sentinel.auth.apikey:main"
 
 [dependency-groups]
 dev = [
-    "httpx>=0.29.0",
     "mypy>=1.13",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",

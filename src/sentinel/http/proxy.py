@@ -10,6 +10,7 @@ from http import HTTPStatus
 
 import h11
 
+from sentinel.auth import AuthError, AuthRegistry, Identity, with_identity
 from sentinel.breaker import Ticket
 from sentinel.config import Settings
 from sentinel.gateway_config import ConfigHolder, GatewayConfig
@@ -62,6 +63,7 @@ class _Plan:
     key: bytes | None  # consistent-hash key
     budget: float  # seconds until the deadline
     retry_safe: bool  # idempotent and bodyless: may be sent more than once
+    identity: Identity | None = None  # set when the route requires auth
 
 
 class _StaleConnectionError(Exception):
@@ -105,6 +107,9 @@ class HttpProxy:
         self._registry = UpstreamRegistry(settings)
         self._registry.sync(self._config.current)
         self._config.subscribe(self._registry.sync)
+        self._auth = AuthRegistry()
+        self._auth.sync(self._config.current.auth)
+        self._config.subscribe(lambda config: self._auth.sync(config.auth))
 
     @property
     def registry(self) -> UpstreamRegistry:
@@ -225,6 +230,14 @@ class HttpProxy:
             if upstream.balancer == "consistent_hash"
             else None
         )
+        identity = None
+        if route.auth is not None:
+            # Before "100 Continue": an unauthenticated client never uploads its body.
+            try:
+                identity = await self._auth.get(route.auth).authenticate(request.headers)
+            except AuthError as exc:
+                await self._reject(client, exc.status, str(exc), headers=exc.headers())
+                return None
         budget = route.timeout or self._s.upstream_timeout
         if (asked_ms := client_deadline_ms(request.headers)) is not None:
             budget = min(budget, asked_ms / 1000)
@@ -235,6 +248,7 @@ class HttpProxy:
             key=key,
             budget=budget,
             retry_safe=request.method in _IDEMPOTENT and not _has_body(request),
+            identity=identity,
         )
 
     def _outgoing(self, plan: _Plan, state: TargetState, remaining: float) -> h11.Request:
@@ -248,7 +262,7 @@ class HttpProxy:
         return h11.Request(
             method=plan.request.method,
             target=plan.route.rewrite(plan.request.target),
-            headers=with_deadline(headers, remaining),
+            headers=with_deadline(with_identity(headers, plan.identity), remaining),
         )
 
     async def _attempt(
@@ -437,7 +451,14 @@ class HttpProxy:
         except (h11.RemoteProtocolError, OSError) as exc:
             raise _UpstreamIOError(502, f"bad upstream response: {exc!r}") from None
 
-    async def _reject(self, client: H11Stream, status: int, detail: str) -> None:
+    async def _reject(
+        self,
+        client: H11Stream,
+        status: int,
+        detail: str,
+        *,
+        headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> None:
         """Send a short error response with Connection: close, if still possible."""
         log.info("rejecting request with %d: %s", status, detail)
         body = f"{status} {HTTPStatus(status).phrase}\n".encode()
@@ -449,6 +470,7 @@ class HttpProxy:
                         (b"content-type", b"text/plain; charset=utf-8"),
                         (b"content-length", str(len(body)).encode()),
                         (b"connection", b"close"),
+                        *(headers or ()),
                     ],
                 ),
                 h11.Data(data=body),

@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,7 @@ from typing import Any
 
 import yaml
 
+from sentinel.auth.models import ApiKeySettings, AuthSettings
 from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
 from sentinel.routing import (
@@ -52,6 +54,7 @@ class ConfigError(ValueError):
 class GatewayConfig:
     upstreams: Mapping[str, Upstream]
     routes: tuple[Route, ...]
+    auth: Mapping[str, AuthSettings] = field(default_factory=dict)
     router: Router = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -150,7 +153,7 @@ def load_config(path: str | Path) -> GatewayConfig:
 
 def parse_config(raw: Any) -> GatewayConfig:
     doc = _mapping(raw, "config")
-    _no_unknown_keys(doc, {"upstreams", "routes"}, "config")
+    _no_unknown_keys(doc, {"upstreams", "routes", "auth"}, "config")
     upstreams = {
         name: _parse_upstream(name, spec)
         for name, spec in _mapping(doc.get("upstreams"), "upstreams").items()
@@ -160,8 +163,57 @@ def parse_config(raw: Any) -> GatewayConfig:
     raw_routes = doc.get("routes")
     if not isinstance(raw_routes, list) or not raw_routes:
         raise ConfigError("routes: must be a non-empty list")
-    routes = tuple(_parse_route(i, spec, upstreams) for i, spec in enumerate(raw_routes))
-    return GatewayConfig(upstreams, routes)
+    auth = {
+        name: _parse_auth(name, spec)
+        for name, spec in _mapping(doc.get("auth") or {}, "auth").items()
+    }
+    routes = tuple(_parse_route(i, spec, upstreams, auth) for i, spec in enumerate(raw_routes))
+    return GatewayConfig(upstreams, routes, auth)
+
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+
+
+def _parse_auth(name: Any, spec: Any) -> AuthSettings:
+    where = f"auth.{name}"
+    if not isinstance(name, str) or not name:
+        raise ConfigError(f"{where}: name must be a non-empty string")
+    spec = _mapping(spec, where)
+    kind = spec.get("type")
+    if kind == "api_key":
+        return _parse_api_key(spec, where)
+    raise ConfigError(f"{where}.type: must be api_key")
+
+
+def _parse_api_key(spec: dict[Any, Any], where: str) -> ApiKeySettings:
+    _no_unknown_keys(spec, {"type", "header", "keys"}, where)
+    header = spec.get("header", "X-API-Key")
+    if not isinstance(header, str) or not _HEADER_NAME.fullmatch(header):
+        raise ConfigError(f"{where}.header: must be a valid header name")
+    if header.lower() in {"host", "content-length", "transfer-encoding", "connection"}:
+        raise ConfigError(f"{where}.header: {header!r} cannot carry an API key")
+    raw_keys = spec.get("keys")
+    if not isinstance(raw_keys, list) or not raw_keys:
+        raise ConfigError(f"{where}.keys: must be a non-empty list of {{id, sha256}}")
+    keys: dict[str, str] = {}
+    ids: set[str] = set()
+    for i, raw_entry in enumerate(raw_keys):
+        at = f"{where}.keys[{i}]"
+        entry = _mapping(raw_entry, at)
+        _no_unknown_keys(entry, {"id", "sha256"}, at)
+        key_id, digest = entry.get("id"), entry.get("sha256")
+        if not isinstance(key_id, str) or not key_id:
+            raise ConfigError(f"{at}.id: must be a non-empty string")
+        if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest.lower()):
+            raise ConfigError(
+                f"{at}.sha256: must be 64 hex characters (generate with sentinel-keygen)"
+            )
+        if key_id in ids or digest.lower() in keys:
+            raise ConfigError(f"{at}: duplicate key id or hash")
+        ids.add(key_id)
+        keys[digest.lower()] = key_id
+    return ApiKeySettings(header=header, keys=keys)
 
 
 def _parse_upstream(name: Any, spec: Any) -> Upstream:
@@ -298,12 +350,22 @@ def _number(value: Any, where: str, *, integer: bool, minimum: float) -> Any:
     return value
 
 
-def _parse_route(index: int, spec: Any, upstreams: Mapping[str, Upstream]) -> Route:
+def _parse_route(
+    index: int,
+    spec: Any,
+    upstreams: Mapping[str, Upstream],
+    auth: Mapping[str, AuthSettings],
+) -> Route:
     where = f"routes[{index}]"
     spec = _mapping(spec, where)
     _no_unknown_keys(
-        spec, {"upstream", "path_prefix", "host", "strip_prefix", "timeout", "retries"}, where
+        spec,
+        {"upstream", "path_prefix", "host", "strip_prefix", "timeout", "retries", "auth"},
+        where,
     )
+    provider = spec.get("auth")
+    if provider is not None and provider not in auth:
+        raise ConfigError(f"{where}.auth: unknown auth provider {provider!r}")
     upstream = spec.get("upstream")
     if upstream not in upstreams:
         raise ConfigError(f"{where}.upstream: unknown upstream {upstream!r}")
@@ -330,6 +392,7 @@ def _parse_route(index: int, spec: Any, upstreams: Mapping[str, Upstream]) -> Ro
         strip_prefix=strip,
         timeout=timeout,
         retries=_parse_retries(spec.get("retries"), f"{where}.retries"),
+        auth=provider,
     )
 
 

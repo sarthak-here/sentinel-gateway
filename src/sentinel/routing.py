@@ -86,6 +86,7 @@ class Route:
     # head (pool wait + connect + upload + upstream think time). None: gateway default.
     timeout: float | None = None
     retries: RetryPolicy = RetryPolicy()
+    auth: str | None = None  # name of a provider under the top-level "auth:" key
 
     @property
     def _prefix(self) -> str:

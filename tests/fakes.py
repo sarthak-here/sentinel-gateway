@@ -21,6 +21,7 @@ class Seen:
     target: str
     headers: dict[str, str]
     body: bytes
+    raw_headers: list[tuple[str, str]] = field(default_factory=list)  # keeps duplicates
 
 
 @dataclass
@@ -87,6 +88,7 @@ class FakeUpstream:
                 target=request.target.decode(),
                 headers={k.decode(): v.decode() for k, v in request.headers},
                 body=body,
+                raw_headers=[(k.decode(), v.decode()) for k, v in request.headers],
             )
             self.seen.append(seen)
             injected = self.fault(seen) if self.fault else None
