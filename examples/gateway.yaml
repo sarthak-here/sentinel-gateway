@@ -1,5 +1,26 @@
 # Example Sentinel config: uv run sentinel --config examples/gateway.yaml
 # Edits are picked up live (file watcher, or SIGHUP on Unix).
+
+security_headers: true       # nosniff, X-Frame-Options, Referrer-Policy; drop Server/X-Powered-By
+
+auth:                        # named providers; routes opt in with "auth: <name>"
+  partners:
+    type: api_key
+    header: X-API-Key        # removed before forwarding; upstream sees X-Auth-Subject: <id>
+    keys:                    # hashes only: run "uv run sentinel-keygen" for a key + hash
+      - id: acme
+        sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+  users:
+    type: jwt
+    jwks_url: https://idp.example.com/.well-known/jwks.json   # or jwks_file: path
+    issuer: https://idp.example.com/
+    audience: sentinel-api
+    algorithms: [RS256, ES256]  # asymmetric only; HS* is refused (algorithm confusion)
+    leeway: 30               # seconds of clock skew allowed on exp/nbf
+    cache_ttl: 300           # refetch keys every 5 min; unknown kid refetches early...
+    refresh_min_interval: 30 # ...but at most every 30 s (random kids cannot flood the IdP)
+    forward_token: false     # strip Authorization; upstream sees X-Auth-Subject: <sub>
+
 upstreams:
   users:
     targets: ["127.0.0.1:9001", "127.0.0.1:9002"]
@@ -29,6 +50,14 @@ routes:
     path_prefix: /users
     upstream: users
     strip_prefix: true
+    auth: users              # 401 + WWW-Authenticate without a valid bearer token
+    cors:                    # preflights answered by the gateway, before auth
+      allow_origins: ["https://app.example.com"]
+      allow_methods: [GET, POST, DELETE]
+      allow_headers: [authorization, content-type]
+      expose_headers: [x-request-id]
+      allow_credentials: true   # not allowed together with "*"
+      max_age: 600
     timeout: 3               # whole-request deadline; remaining ms sent as X-Request-Timeout-Ms
     retries:                 # GET/HEAD/PUT/DELETE/OPTIONS without a body only
       attempts: 2
@@ -38,6 +67,7 @@ routes:
   - host: "*.example.com"
     path_prefix: /carts
     upstream: carts
+    auth: partners
   # everything else
   - path_prefix: /
     upstream: web

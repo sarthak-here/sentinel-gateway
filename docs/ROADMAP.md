@@ -53,10 +53,10 @@ _Learn: Timeouts/deadlines, idempotency and retries, retry storms, circuit break
 
 _Learn: JWT pitfalls (alg=none, alg confusion), JWKS rotation, CORS_
 
-- [ ] `feat(auth): API key auth with hashed keys`
-- [ ] `feat(auth): JWT validation with cached JWKS and kid rotation`
-- [ ] `feat(security): CORS policy and security response headers`
-- [ ] `test: auth tests for expired, alg=none and wrong-audience tokens`
+- [x] `feat(auth): API key auth with hashed keys`
+- [x] `feat(auth): JWT validation with cached JWKS and kid rotation`
+- [x] `feat(security): CORS policy and security response headers`
+- [x] `test: auth tests for expired, alg=none and wrong-audience tokens`
 
 ## Day 7: Security II: rate limiting + hardening
 

@@ -82,11 +82,18 @@ Current stage: an HTTP/1.1 reverse proxy on h11 with:
   and `Via` added; client-supplied `X-Forwarded-*` discarded unless `--trust-forwarded`.
 - **Hot reload**: immutable config swapped atomically. In-flight requests keep their snapshot,
   invalid configs are rejected, and warm pools survive reloads.
+- **Authentication at the edge**: API keys stored as SHA-256 hashes, and JWTs verified against
+  a cached JWKS (pinned asymmetric algorithms, required `exp`/`iss`/`aud`/`sub`, kid rotation
+  with single-flight, rate-limited refreshes, last good keys kept during an IdP outage). The
+  credential is stripped and the upstream gets `X-Auth-Subject`; client-sent `X-Auth-*` is
+  always removed. A 37-case attack suite covers `alg=none`, HS256 algorithm confusion and more.
+- **CORS and security headers**: per-route CORS with gateway-answered preflights; `nosniff`,
+  `X-Frame-Options` and `Referrer-Policy` added, `Server`/`X-Powered-By` removed.
 - **Streaming**: bodies streamed both ways, keep-alive, chunked, `Expect: 100-continue`, 431/413
   limits, and 502/504 on upstream failure.
 
-See [`examples/gateway.yaml`](examples/gateway.yaml) for every option. Authentication (API keys,
-JWT) and CORS come next (see the roadmap).
+See [`examples/gateway.yaml`](examples/gateway.yaml) for every option. Rate limiting and request
+hardening come next (see the roadmap).
 
 ## Tech stack
 
@@ -116,7 +123,7 @@ JWT) and CORS come next (see the roadmap).
 - [x] **Routing + header hygiene + hot reload**
 - [x] **Connection pool + load balancing + health checks**
 - [x] **Resilience patterns**
-- [ ] **Security I: authentication**
+- [x] **Security I: authentication**
 - [ ] **Security II: rate limiting + hardening**
 - [ ] **TLS, mTLS, WebSocket and SSE pass-through**
 - [ ] **Multi-process runtime, control plane, observability**
