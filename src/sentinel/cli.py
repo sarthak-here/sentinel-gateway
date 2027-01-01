@@ -30,6 +30,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--upstream-timeout", type=float, default=d.upstream_timeout)
     p.add_argument("--max-body-bytes", type=int, default=d.max_body_bytes)
     p.add_argument(
+        "--header-timeout",
+        type=float,
+        default=d.header_timeout,
+        help="seconds to receive a whole request head (slowloris guard)",
+    )
+    p.add_argument(
+        "--max-connections-per-ip",
+        type=int,
+        default=d.max_connections_per_ip,
+        help="0 = unlimited (use 0 or a high value behind a load balancer)",
+    )
+    p.add_argument(
         "--trust-forwarded",
         action="store_true",
         help="keep incoming X-Forwarded-* (only if all clients are trusted proxies)",
@@ -52,6 +64,8 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         mode=args.mode,
         upstream_timeout=args.upstream_timeout,
         max_body_bytes=args.max_body_bytes,
+        header_timeout=args.header_timeout,
+        max_connections_per_ip=args.max_connections_per_ip,
         trust_forwarded=args.trust_forwarded,
     )
 

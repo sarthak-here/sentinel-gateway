@@ -22,6 +22,13 @@ class HeadersTooLargeError(h11.RemoteProtocolError):
         super().__init__(f"header block of ~{size} bytes exceeds {limit}", 431)
 
 
+class HeadTimeoutError(h11.RemoteProtocolError):
+    """The request head did not arrive in time (slowloris): answer 408."""
+
+    def __init__(self, limit: float) -> None:
+        super().__init__(f"request head not received within {limit:g} s", 408)
+
+
 def header_block_size(event: _HeadEvent) -> int:
     """Approximate on-the-wire size of a request/response head."""
     if isinstance(event, h11.Request):
@@ -50,7 +57,9 @@ class H11Stream:
         # CORS, so browser code can read a 401 or 503 instead of a CORS failure).
         self.error_headers: list[tuple[bytes, bytes]] = []
 
-    async def next_event(self, read_timeout: float | None) -> h11.Event:
+    async def next_event(
+        self, read_timeout: float | None, *, head_timeout: float | None = None
+    ) -> h11.Event:
         """Return the next h11 event, reading from the socket as needed.
 
         ``read_timeout`` bounds each socket read (not the whole call), so a
@@ -63,11 +72,32 @@ class H11Stream:
         stops a head that trickles in without ever completing, but a complete
         oversized head arriving in a single read slips past it, so the parsed
         head is measured too.
+
+        ``head_timeout`` (when waiting for a request) bounds the *whole* head,
+        counted from its first byte. ``read_timeout`` alone cannot stop a
+        slowloris client, which sends one header byte just before each read
+        times out and holds the connection forever. Idle time before the first
+        byte is still governed by ``read_timeout`` (the keep-alive wait).
         """
+        loop = asyncio.get_running_loop()
+        deadline = None
+        if head_timeout is not None and self.conn.trailing_data[0]:
+            deadline = loop.time() + head_timeout  # a pipelined head already started
         while True:
             event = self.conn.next_event()
             if event is h11.NEED_DATA:
-                data = await asyncio.wait_for(self._reader.read(self._read_size), read_timeout)
+                timeout = read_timeout
+                if deadline is not None:
+                    left = deadline - loop.time()
+                    timeout = left if timeout is None else min(timeout, left)
+                try:
+                    data = await asyncio.wait_for(self._reader.read(self._read_size), timeout)
+                except TimeoutError:
+                    if deadline is not None and loop.time() >= deadline:
+                        raise HeadTimeoutError(head_timeout or 0) from None
+                    raise
+                if head_timeout is not None and deadline is None and data:
+                    deadline = loop.time() + head_timeout
                 self.conn.receive_data(data)  # b"" signals EOF to h11
                 continue
             if event is h11.PAUSED:

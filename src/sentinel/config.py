@@ -19,6 +19,10 @@ class Settings:
     mode: str = "http"  # "http" (L7) or "tcp" (L4)
     upstream_timeout: float = 30.0  # default per-request deadline (routes can override)
     keepalive_timeout: float = 15.0  # idle time allowed between requests on a connection
+    header_timeout: float = 10.0  # whole request head, from its first byte (slowloris)
+    # Concurrent connections per client IP (0 = unlimited). Behind a load
+    # balancer every client shares its IP: raise or disable it there.
+    max_connections_per_ip: int = 256
     max_header_bytes: int = 16 * 1024
     max_body_bytes: int = 10 * 1024 * 1024
     # Only enable when every client is a trusted proxy (e.g. behind a cloud LB);

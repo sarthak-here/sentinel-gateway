@@ -119,6 +119,7 @@ class HttpProxy:
             GatewayConfig.single(settings.upstream_host, settings.upstream_port)
         )
         self._background: set[asyncio.Task[None]] = set()
+        self._connections_per_ip: dict[str, int] = {}
         self._registry = UpstreamRegistry(settings)
         self._registry.sync(self._config.current)
         self._config.subscribe(self._registry.sync)
@@ -144,9 +145,30 @@ class HttpProxy:
         await self._limiter.aclose()
 
     async def __call__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        s = self._s
         peer = writer.get_extra_info("peername")
         client_ip = str(peer[0]) if peer else "unknown"
+        cap = self._s.max_connections_per_ip
+        open_now = self._connections_per_ip.get(client_ip, 0)
+        if cap and open_now >= cap:
+            # Refused before reading anything: answering would cost what we are
+            # protecting. One IP must not hold every slot (slowloris, or a leak).
+            log.warning("closing connection from %s: %d already open", client_ip, open_now)
+            writer.close()
+            return
+        self._connections_per_ip[client_ip] = open_now + 1
+        try:
+            await self._serve(reader, writer, client_ip)
+        finally:
+            left = self._connections_per_ip[client_ip] - 1
+            if left:
+                self._connections_per_ip[client_ip] = left
+            else:
+                del self._connections_per_ip[client_ip]  # no unbounded growth
+
+    async def _serve(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, client_ip: str
+    ) -> None:
+        s = self._s
         client = H11Stream(
             h11.Connection(h11.SERVER, max_incomplete_event_size=s.max_header_bytes),
             reader,
@@ -156,7 +178,7 @@ class HttpProxy:
         while True:
             try:
                 # Between requests the client may sit idle up to keepalive_timeout.
-                event = await client.next_event(s.keepalive_timeout)
+                event = await client.next_event(s.keepalive_timeout, head_timeout=s.header_timeout)
             except TimeoutError:
                 return
             except h11.RemoteProtocolError as exc:
