@@ -16,6 +16,7 @@ from sentinel.breaker import Ticket
 from sentinel.config import Settings
 from sentinel.gateway_config import ConfigHolder, GatewayConfig
 from sentinel.http.cors import actual_request, is_preflight, preflight, replace_cors_headers
+from sentinel.http.framing import AmbiguousFramingError, check_framing
 from sentinel.http.headers import (
     client_deadline_ms,
     client_response_headers,
@@ -313,8 +314,12 @@ class HttpProxy:
     ) -> tuple[Route, str] | None:
         """Validate the request head and find its route; on failure answer the client."""
         try:
+            check_framing(request)
             check_declared_length(request.headers, self._s.max_body_bytes)
             path = request_path(request.target)
+        except AmbiguousFramingError as exc:
+            await self._reject(client, exc.status_code, str(exc))
+            return None
         except BodyTooLargeError as exc:
             await self._reject(client, exc.status_code, str(exc))
             return None

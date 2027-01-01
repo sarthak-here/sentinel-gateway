@@ -101,6 +101,9 @@ def upstream_request_headers(
     if not host:  # HTTP/1.0 clients may omit Host; HTTP/1.1 upstreams require it
         out.append((b"host", upstream_authority.encode()))
     if chunked:  # body length unknown: re-declare chunked framing for this hop
+        # Never send both framings (RFC 9112 6.3: an intermediary must remove
+        # Content-Length). Such requests are rejected earlier; this is the backstop.
+        out = [(n, v) for n, v in out if n != b"content-length"]
         out.append((b"transfer-encoding", b"chunked"))
     return out
 
@@ -114,5 +117,9 @@ def client_response_headers(headers: Iterable[tuple[bytes, bytes]]) -> Headers:
     """
     original = list(headers)
     out = [(n, v) for n, v in strip_hop_by_hop(original) if n != b"via"]
+    if any(n == b"transfer-encoding" for n, _ in original):
+        # h11 framed the upstream's body as chunked; a Content-Length next to it
+        # is a lie about that body and must not reach the client.
+        out = [(n, v) for n, v in out if n != b"content-length"]
     out.append((b"via", b", ".join([*_values(original, b"via"), VIA])))
     return out
