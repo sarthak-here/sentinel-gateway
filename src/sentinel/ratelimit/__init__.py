@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError
 
-from sentinel.ratelimit.lua import TOKEN_BUCKET
+from sentinel.ratelimit.lua import SLIDING_WINDOW, TOKEN_BUCKET
 from sentinel.routing import RateLimitPolicy
 
 log = logging.getLogger(__name__)
@@ -59,31 +59,65 @@ def limiter_key(prefix: str, route_label: str, algorithm: str, value: bytes) -> 
 
 
 class LocalLimiter:
-    """Same algorithms in process memory: for a single node, or tests.
+    """The same algorithms in process memory: for a single node, or tests.
 
     Bounded: the least recently used keys are dropped beyond ``max_keys``, so a
     flood of distinct keys (spoofed headers) cannot exhaust memory. Dropping a
-    key resets it to "full", which only ever errs towards allowing.
+    key resets it to "nothing used", which only ever errs towards allowing.
     """
 
     def __init__(self, max_keys: int = 100_000, clock: Callable[[], float] = time.monotonic):
-        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._state: OrderedDict[str, tuple[float, float, float]] = OrderedDict()
         self._max_keys = max_keys
         self._clock = clock
 
     def hit(self, key: str, policy: RateLimitPolicy) -> Decision:
+        state = self._state.pop(key, None)
+        if policy.algorithm == "sliding_window":
+            decision, state = self._sliding_window(state, policy)
+        else:
+            decision, state = self._token_bucket(state, policy)
+        self._state[key] = state
+        if len(self._state) > self._max_keys:
+            self._state.popitem(last=False)
+        return decision
+
+    def _token_bucket(
+        self, state: tuple[float, float, float] | None, policy: RateLimitPolicy
+    ) -> tuple[Decision, tuple[float, float, float]]:
         now = self._clock()
         rate = policy.limit / policy.window  # tokens per second
         capacity = policy.capacity
-        tokens, ts = self._buckets.pop(key, (float(capacity), now))
+        tokens, ts, _ = state or (float(capacity), now, 0.0)
         tokens = min(capacity, tokens + max(0.0, now - ts) * rate)
         allowed = tokens >= 1
         tokens = tokens - 1 if allowed else tokens
-        self._buckets[key] = (tokens, now)
-        if len(self._buckets) > self._max_keys:
-            self._buckets.popitem(last=False)
         retry = 0.0 if allowed else (1 - tokens) / rate
-        return Decision(allowed, capacity, int(tokens), retry)
+        return Decision(allowed, capacity, int(tokens), retry), (tokens, now, 0.0)
+
+    def _sliding_window(
+        self, state: tuple[float, float, float] | None, policy: RateLimitPolicy
+    ) -> tuple[Decision, tuple[float, float, float]]:
+        window, limit = policy.window, policy.limit
+        now = self._clock()
+        wid = now // window
+        sid, cur, prev = state or (wid, 0.0, 0.0)
+        if sid == wid - 1:
+            prev, cur = cur, 0.0
+        elif sid != wid:
+            prev, cur = 0.0, 0.0
+        elapsed = now - wid * window
+        used = prev * (window - elapsed) / window + cur
+        retry = 0.0
+        allowed = used + 1 <= limit
+        if allowed:
+            cur += 1
+            used += 1
+        elif cur + 1 <= limit:
+            retry = min((used + 1 - limit) * window / prev, window - elapsed)
+        else:
+            retry = (window - elapsed) + window * (1 - (limit - 1) / cur)
+        return Decision(allowed, limit, math.floor(limit - used), retry), (wid, cur, prev)
 
 
 class RedisLimiter:
@@ -105,14 +139,23 @@ class RedisLimiter:
         # register_script sends EVALSHA (script body cached in Redis) and falls
         # back to EVAL when Redis answers NOSCRIPT (e.g. after a Redis restart).
         self._token_bucket = self._client.register_script(TOKEN_BUCKET)
+        self._sliding_window = self._client.register_script(SLIDING_WINDOW)
 
     async def hit(self, key: str, policy: RateLimitPolicy) -> Decision:
-        rate_per_ms = policy.limit / (policy.window * 1000)
         async with asyncio.timeout(self.settings.timeout):
-            allowed, remaining, retry_ms = await self._token_bucket(
-                keys=[key], args=[rate_per_ms, policy.capacity, 1]
-            )
-        return Decision(bool(allowed), policy.capacity, int(remaining), int(retry_ms) / 1000)
+            if policy.algorithm == "sliding_window":
+                window_ms = max(1, round(policy.window * 1000))
+                allowed, remaining, retry_ms = await self._sliding_window(
+                    keys=[key], args=[window_ms, policy.limit]
+                )
+                limit = policy.limit
+            else:
+                rate_per_ms = policy.limit / (policy.window * 1000)
+                allowed, remaining, retry_ms = await self._token_bucket(
+                    keys=[key], args=[rate_per_ms, policy.capacity, 1]
+                )
+                limit = policy.capacity
+        return Decision(bool(allowed), limit, int(remaining), int(retry_ms) / 1000)
 
     async def aclose(self) -> None:
         await self._client.aclose()

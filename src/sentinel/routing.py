@@ -83,13 +83,15 @@ class RateLimitPolicy:
 
     token_bucket: refills ``limit`` tokens per ``window`` and holds up to ``burst``,
     so short bursts are allowed while the long-run average stays at the limit.
+    sliding_window: at most ``limit`` requests in any ``window`` (estimated from
+    two fixed-window counters); no bursts beyond the limit. Suits quotas.
     """
 
     limit: int
     window: float = 1.0
     algorithm: str = "token_bucket"
-    burst: int | None = None  # bucket size; None = limit
-    key: str = "client_ip"  # client_ip | header:<Name>
+    burst: int | None = None  # bucket size (token_bucket only); None = limit
+    key: str = "client_ip"  # client_ip | subject (authenticated tenant) | header:<Name>
     backend: str = "local"  # local (this process) | redis (shared by all gateway nodes)
     on_error: str = "allow"  # redis down: allow (fail open) or deny (fail closed, 503)
 
@@ -126,11 +128,12 @@ class Route:
     auth: str | None = None  # name of a provider under the top-level "auth:" key
     cors: CorsPolicy | None = None
     rate_limit: RateLimitPolicy | None = None
+    name: str | None = None  # stable id (rate-limit keys, later metrics); default: host + path
 
     @property
     def label(self) -> str:
         """Stable identifier, e.g. for rate-limit keys: ``api.example.com/users``."""
-        return f"{self.host or '*'}{self.path_prefix}"
+        return self.name or f"{self.host or '*'}{self.path_prefix}"
 
     @property
     def _prefix(self) -> str:

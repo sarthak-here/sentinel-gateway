@@ -39,3 +39,49 @@ redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', now)
 redis.call('PEXPIRE', KEYS[1], math.ceil((capacity - tokens) / rate) + 1000)
 return {allowed, math.floor(tokens), retry}
 """
+
+# Sliding window counter. KEYS[1] state; ARGV: window (ms), limit.
+# Keeps counts for the current and previous fixed windows and estimates the
+# last `window` ms as prev * (unexpired share of the previous window) + cur.
+# O(1) memory per key, unlike a log of timestamps, and no edge burst: a fixed
+# window lets 2x the limit through around a window boundary.
+# Returns {allowed (0/1), remaining (floored), retry after ms}.
+SLIDING_WINDOW = """
+local window = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local id = math.floor(now / window)
+local state = redis.call('HMGET', KEYS[1], 'id', 'cur', 'prev')
+local sid = tonumber(state[1])
+local cur = tonumber(state[2]) or 0
+local prev = tonumber(state[3]) or 0
+if sid == nil then
+  cur = 0
+  prev = 0
+elseif sid == id - 1 then
+  prev = cur
+  cur = 0
+elseif sid ~= id then
+  cur = 0
+  prev = 0
+end
+local elapsed = now - id * window
+local used = prev * (window - elapsed) / window + cur
+local allowed = 0
+local retry = 0
+if used + 1 <= limit then
+  cur = cur + 1
+  used = used + 1
+  allowed = 1
+elseif cur + 1 <= limit then
+  -- the previous window's share decays by prev/window per ms
+  retry = math.min(math.ceil((used + 1 - limit) * window / prev), window - elapsed)
+else
+  -- this window alone is full: wait for it to end and then decay enough
+  retry = (window - elapsed) + math.ceil(window * (1 - (limit - 1) / cur))
+end
+redis.call('HSET', KEYS[1], 'id', id, 'cur', cur, 'prev', prev)
+redis.call('PEXPIRE', KEYS[1], window * 2)
+return {allowed, math.floor(limit - used), retry}
+"""

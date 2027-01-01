@@ -247,7 +247,8 @@ class HttpProxy:
                 return await self._preflight(client, route.cors, request)
             cors = actual_request(route.cors, request.headers)
             client.error_headers = cors
-        limited = await self._rate_limit(client, route, request, client_ip)
+        by_subject = route.rate_limit is not None and route.rate_limit.key == "subject"
+        limited = [] if by_subject else await self._rate_limit(client, route, request, client_ip)
         if limited is None:
             return False
         upstream = config.upstreams[route.upstream]
@@ -263,6 +264,11 @@ class HttpProxy:
                 identity = await self._auth.get(route.auth).authenticate(request.headers)
             except AuthError as exc:
                 await self._reject(client, exc.status, str(exc), headers=exc.headers())
+                return False
+        if by_subject:  # per tenant: needs the verified identity, so after auth
+            assert identity is not None
+            limited = await self._rate_limit(client, route, request, identity.subject)
+            if limited is None:
                 return False
         budget = route.timeout or self._s.upstream_timeout
         if (asked_ms := client_deadline_ms(request.headers)) is not None:
@@ -301,17 +307,19 @@ class HttpProxy:
         return route, path
 
     async def _rate_limit(
-        self, client: H11Stream, route: Route, request: h11.Request, client_ip: str
+        self, client: H11Stream, route: Route, request: h11.Request, fallback: str
     ) -> list[tuple[bytes, bytes]] | None:
         """Headers to add to the response, or None if the request was rejected.
 
-        Runs before auth: a flood of bad credentials is limited too, instead of
-        costing a signature check each.
+        ``fallback`` is the key value unless the policy keys on a header: the
+        client IP, or the verified subject for per-tenant limits. IP and header
+        limits run before auth, so a flood of bad credentials is limited too
+        instead of costing a signature check each.
         """
         policy = route.rate_limit
         if policy is None:
             return []
-        value = client_ip.encode()
+        value = fallback.encode()
         if policy.key.startswith("header:"):
             name = policy.key[7:].lower().encode()
             # No header: fall back to the IP, so omitting it is no way around the limit.

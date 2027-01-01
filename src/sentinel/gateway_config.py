@@ -206,7 +206,7 @@ def _parse_redis(raw: Any) -> RedisSettings:
     return RedisSettings(**values)
 
 
-_LIMIT_ALGORITHMS = frozenset({"token_bucket"})
+_LIMIT_ALGORITHMS = frozenset({"token_bucket", "sliding_window"})
 
 
 def _parse_rate_limit(raw: Any, where: str) -> RateLimitPolicy:
@@ -230,12 +230,14 @@ def _parse_rate_limit(raw: Any, where: str) -> RateLimitPolicy:
                 raise ConfigError(f"{where}.{key}: must be one of {sorted(allowed)}")
             values[key] = spec[key]
     if "burst" in spec:
+        if values.get("algorithm", "token_bucket") != "token_bucket":
+            raise ConfigError(f"{where}.burst: only used with algorithm: token_bucket")
         values["burst"] = _number(spec["burst"], f"{where}.burst", integer=True, minimum=1)
     if "key" in spec:
         key = spec["key"]
         header = isinstance(key, str) and key.startswith("header:")
-        if key != "client_ip" and not (header and _HEADER_NAME.fullmatch(key[7:])):
-            raise ConfigError(f"{where}.key: use client_ip or header:<Name>")
+        if key not in ("client_ip", "subject") and not (header and _HEADER_NAME.fullmatch(key[7:])):
+            raise ConfigError(f"{where}.key: use client_ip, subject or header:<Name>")
         values["key"] = key
     return RateLimitPolicy(**values)
 
@@ -483,12 +485,23 @@ def _parse_route(
             "auth",
             "cors",
             "rate_limit",
+            "name",
         },
         where,
     )
     provider = spec.get("auth")
     if provider is not None and provider not in auth:
         raise ConfigError(f"{where}.auth: unknown auth provider {provider!r}")
+    name = spec.get("name")
+    if name is not None and (not isinstance(name, str) or not _ROUTE_NAME.fullmatch(name)):
+        raise ConfigError(f"{where}.name: letters, digits, '.', '_' and '-' only")
+    rate_limit = (
+        _parse_rate_limit(spec["rate_limit"], f"{where}.rate_limit")
+        if "rate_limit" in spec
+        else None
+    )
+    if rate_limit is not None and rate_limit.key == "subject" and provider is None:
+        raise ConfigError(f"{where}.rate_limit.key: subject needs the route to have auth")
     upstream = spec.get("upstream")
     if upstream not in upstreams:
         raise ConfigError(f"{where}.upstream: unknown upstream {upstream!r}")
@@ -517,14 +530,12 @@ def _parse_route(
         retries=_parse_retries(spec.get("retries"), f"{where}.retries"),
         auth=provider,
         cors=_parse_cors(spec["cors"], f"{where}.cors") if "cors" in spec else None,
-        rate_limit=(
-            _parse_rate_limit(spec["rate_limit"], f"{where}.rate_limit")
-            if "rate_limit" in spec
-            else None
-        ),
+        rate_limit=rate_limit,
+        name=name,
     )
 
 
+_ROUTE_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _ORIGIN = re.compile(r"https?://[a-z0-9.-]+(:\d{1,5})?")
 _METHOD = re.compile(r"[A-Z]+")
 

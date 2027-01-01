@@ -66,7 +66,7 @@ def test_local_limiter_memory_is_bounded() -> None:
     policy = RateLimitPolicy(limit=1, window=60)
     for i in range(1000):  # e.g. an attacker rotating spoofed header values
         limiter.hit(f"k{i}", policy)
-    assert len(limiter._buckets) == 100
+    assert len(limiter._state) == 100
 
 
 def test_key_hashes_client_values() -> None:
