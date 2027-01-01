@@ -3,6 +3,23 @@
 
 security_headers: true       # nosniff, X-Frame-Options, Referrer-Policy; drop Server/X-Powered-By
 
+redis:                       # shared state for rate limits across gateway nodes
+  url: redis://127.0.0.1:6379/0
+  timeout: 0.05              # per check; then on_error decides (fail open by default)
+  max_connections: 32        # per process; a burst waits for a connection, never fails open
+
+access:                      # global IP rules, checked before routing (deny wins)
+  deny: ["198.51.100.0/24"]
+
+waf:                         # built-in rules: traversal, control-chars, nul-byte-query,
+  mode: block                # sqli, xss, scanner. "log" = report matches, block nothing
+  max_uri_length: 8192       # 414 beyond this
+  disable: []                # built-in ids causing false positives
+  rules:
+    - id: no-wordpress
+      target: path           # path | query | header:<Name> (inputs decoded, lower-cased)
+      pattern: "^/wp-(admin|login)"
+
 auth:                        # named providers; routes opt in with "auth: <name>"
   partners:
     type: api_key
@@ -48,9 +65,17 @@ routes:
   # api.example.com/users/42 -> users service sees /42
   - host: api.example.com
     path_prefix: /users
+    name: users-api          # stable id for rate-limit keys (default: host + path)
     upstream: users
     strip_prefix: true
     auth: users              # 401 + WWW-Authenticate without a valid bearer token
+    rate_limit:              # per tenant (JWT sub), shared by all nodes via Redis
+      algorithm: sliding_window   # at most `limit` in any `window`; no edge bursts
+      limit: 600
+      window: 60
+      key: subject           # client_ip | subject | header:<Name>
+      backend: redis
+      on_error: allow        # Redis down: allow (fail open) or deny (503)
     cors:                    # preflights answered by the gateway, before auth
       allow_origins: ["https://app.example.com"]
       allow_methods: [GET, POST, DELETE]
@@ -68,6 +93,13 @@ routes:
     path_prefix: /carts
     upstream: carts
     auth: partners
+    rate_limit:              # token bucket: 20/s on average, bursts of up to 50
+      limit: 20
+      window: 1
+      burst: 50
+      key: client_ip         # runs before auth, so credential guessing is limited too
+    access:
+      allow: ["10.0.0.0/8", "2001:db8::/32"]
   # everything else
   - path_prefix: /
     upstream: web

@@ -87,13 +87,22 @@ Current stage: an HTTP/1.1 reverse proxy on h11 with:
   with single-flight, rate-limited refreshes, last good keys kept during an IdP outage). The
   credential is stripped and the upstream gets `X-Auth-Subject`; client-sent `X-Auth-*` is
   always removed. A 37-case attack suite covers `alg=none`, HS256 algorithm confusion and more.
+- **Rate limiting**: token bucket or sliding window per route, keyed by client IP, header or
+  authenticated tenant; shared across gateway nodes as atomic Redis Lua scripts on Redis's
+  clock (400 concurrent checks from 4 nodes admit exactly the limit), or in process. 429 with
+  `Retry-After`; fail open or closed when Redis is down.
+- **Hardening**: whole-head deadline against slowloris (408) and a per-IP connection cap;
+  requests with both `Content-Length` and `Transfer-Encoding` (and TE in HTTP/1.0) refused, and
+  one framing header only ever forwarded; IP allow/deny lists (global and per route, IPv4-mapped
+  addresses normalised); a small WAF with ids, custom rules, log mode and repeated decoding.
 - **CORS and security headers**: per-route CORS with gateway-answered preflights; `nosniff`,
   `X-Frame-Options` and `Referrer-Policy` added, `Server`/`X-Powered-By` removed.
 - **Streaming**: bodies streamed both ways, keep-alive, chunked, `Expect: 100-continue`, 431/413
   limits, and 502/504 on upstream failure.
 
-See [`examples/gateway.yaml`](examples/gateway.yaml) for every option. Rate limiting and request
-hardening come next (see the roadmap).
+See [`examples/gateway.yaml`](examples/gateway.yaml) for every option. TLS, mTLS and WebSocket/SSE
+pass-through come next (see the roadmap). The rate-limit tests use a real Redis
+(`SENTINEL_TEST_REDIS`, default `redis://127.0.0.1:6379/15`; skipped if none is running).
 
 ## Tech stack
 
@@ -124,7 +133,7 @@ hardening come next (see the roadmap).
 - [x] **Connection pool + load balancing + health checks**
 - [x] **Resilience patterns**
 - [x] **Security I: authentication**
-- [ ] **Security II: rate limiting + hardening**
+- [x] **Security II: rate limiting + hardening**
 - [ ] **TLS, mTLS, WebSocket and SSE pass-through**
 - [ ] **Multi-process runtime, control plane, observability**
 - [ ] **Benchmarks, ADRs, docs**

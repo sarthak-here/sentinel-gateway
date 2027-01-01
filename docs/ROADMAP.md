@@ -62,11 +62,11 @@ _Learn: JWT pitfalls (alg=none, alg confusion), JWKS rotation, CORS_
 
 _Learn: Token bucket vs sliding window, Redis Lua atomicity, request smuggling, slowloris_
 
-- [ ] `feat(ratelimit): distributed token bucket as an atomic Redis Lua script`
-- [ ] `feat(ratelimit): sliding-window limiter keyed by tenant and route`
-- [ ] `feat(security): slowloris guard with header read timeout and per-IP connection cap`
-- [ ] `feat(security): reject ambiguous Content-Length/Transfer-Encoding requests`
-- [ ] `feat(security): IP allow/deny lists and basic WAF rules`
+- [x] `feat(ratelimit): distributed token bucket as an atomic Redis Lua script`
+- [x] `feat(ratelimit): sliding-window limiter keyed by tenant and route`
+- [x] `feat(security): slowloris guard with header read timeout and per-IP connection cap`
+- [x] `feat(security): reject ambiguous Content-Length/Transfer-Encoding requests`
+- [x] `feat(security): IP allow/deny lists and basic WAF rules`
 
 ## Day 8: TLS, mTLS, WebSocket and SSE pass-through
 
