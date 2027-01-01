@@ -33,11 +33,13 @@ import yaml
 from sentinel.auth.models import JWT_ALGORITHMS, ApiKeySettings, AuthSettings, JwtSettings
 from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
+from sentinel.ratelimit import RedisSettings
 from sentinel.routing import (
     BreakerSettings,
     CorsPolicy,
     HealthSettings,
     PoolSettings,
+    RateLimitPolicy,
     RetryPolicy,
     Route,
     Router,
@@ -58,6 +60,7 @@ class GatewayConfig:
     routes: tuple[Route, ...]
     auth: Mapping[str, AuthSettings] = field(default_factory=dict)
     security_headers: bool = True
+    redis: RedisSettings | None = None
     router: Router = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -156,7 +159,7 @@ def load_config(path: str | Path) -> GatewayConfig:
 
 def parse_config(raw: Any) -> GatewayConfig:
     doc = _mapping(raw, "config")
-    _no_unknown_keys(doc, {"upstreams", "routes", "auth", "security_headers"}, "config")
+    _no_unknown_keys(doc, {"upstreams", "routes", "auth", "security_headers", "redis"}, "config")
     security_headers = doc.get("security_headers", True)
     if not isinstance(security_headers, bool):
         raise ConfigError("security_headers: must be true or false")
@@ -174,7 +177,67 @@ def parse_config(raw: Any) -> GatewayConfig:
         for name, spec in _mapping(doc.get("auth") or {}, "auth").items()
     }
     routes = tuple(_parse_route(i, spec, upstreams, auth) for i, spec in enumerate(raw_routes))
-    return GatewayConfig(upstreams, routes, auth, security_headers)
+    redis = _parse_redis(doc["redis"]) if "redis" in doc else None
+    for i, route in enumerate(routes):
+        if route.rate_limit and route.rate_limit.backend == "redis" and redis is None:
+            raise ConfigError(f"routes[{i}].rate_limit: backend redis needs a top-level redis:")
+    return GatewayConfig(upstreams, routes, auth, security_headers, redis)
+
+
+def _parse_redis(raw: Any) -> RedisSettings:
+    spec = _mapping({} if raw is None else raw, "redis")
+    _no_unknown_keys(spec, set(RedisSettings.__dataclass_fields__), "redis")
+    values: dict[str, Any] = {}
+    if "url" in spec:
+        url = spec["url"]
+        if not isinstance(url, str) or urlsplit(url).scheme not in {"redis", "rediss", "unix"}:
+            raise ConfigError("redis.url: must be a redis://, rediss:// or unix:// URL")
+        values["url"] = url
+    if "timeout" in spec:
+        values["timeout"] = _number(spec["timeout"], "redis.timeout", integer=False, minimum=0.001)
+    if "max_connections" in spec:
+        values["max_connections"] = _number(
+            spec["max_connections"], "redis.max_connections", integer=True, minimum=1
+        )
+    if "prefix" in spec:
+        if not isinstance(spec["prefix"], str) or not spec["prefix"]:
+            raise ConfigError("redis.prefix: must be a non-empty string")
+        values["prefix"] = spec["prefix"]
+    return RedisSettings(**values)
+
+
+_LIMIT_ALGORITHMS = frozenset({"token_bucket"})
+
+
+def _parse_rate_limit(raw: Any, where: str) -> RateLimitPolicy:
+    spec = _mapping(raw, where)
+    _no_unknown_keys(spec, set(RateLimitPolicy.__dataclass_fields__), where)
+    if "limit" not in spec:
+        raise ConfigError(f"{where}.limit: required (requests per window)")
+    values: dict[str, Any] = {
+        "limit": _number(spec["limit"], f"{where}.limit", integer=True, minimum=1)
+    }
+    if "window" in spec:
+        values["window"] = _number(spec["window"], f"{where}.window", integer=False, minimum=0.001)
+    choices = {
+        "algorithm": _LIMIT_ALGORITHMS,
+        "backend": {"local", "redis"},
+        "on_error": {"allow", "deny"},
+    }
+    for key, allowed in choices.items():
+        if key in spec:
+            if spec[key] not in allowed:
+                raise ConfigError(f"{where}.{key}: must be one of {sorted(allowed)}")
+            values[key] = spec[key]
+    if "burst" in spec:
+        values["burst"] = _number(spec["burst"], f"{where}.burst", integer=True, minimum=1)
+    if "key" in spec:
+        key = spec["key"]
+        header = isinstance(key, str) and key.startswith("header:")
+        if key != "client_ip" and not (header and _HEADER_NAME.fullmatch(key[7:])):
+            raise ConfigError(f"{where}.key: use client_ip or header:<Name>")
+        values["key"] = key
+    return RateLimitPolicy(**values)
 
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
@@ -410,7 +473,17 @@ def _parse_route(
     spec = _mapping(spec, where)
     _no_unknown_keys(
         spec,
-        {"upstream", "path_prefix", "host", "strip_prefix", "timeout", "retries", "auth", "cors"},
+        {
+            "upstream",
+            "path_prefix",
+            "host",
+            "strip_prefix",
+            "timeout",
+            "retries",
+            "auth",
+            "cors",
+            "rate_limit",
+        },
         where,
     )
     provider = spec.get("auth")
@@ -444,6 +517,11 @@ def _parse_route(
         retries=_parse_retries(spec.get("retries"), f"{where}.retries"),
         auth=provider,
         cors=_parse_cors(spec["cors"], f"{where}.cors") if "cors" in spec else None,
+        rate_limit=(
+            _parse_rate_limit(spec["rate_limit"], f"{where}.rate_limit")
+            if "rate_limit" in spec
+            else None
+        ),
     )
 
 

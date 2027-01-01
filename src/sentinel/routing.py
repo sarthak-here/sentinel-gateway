@@ -78,6 +78,27 @@ class CorsPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class RateLimitPolicy:
+    """``limit`` requests per ``window`` seconds for each key (client IP, header...).
+
+    token_bucket: refills ``limit`` tokens per ``window`` and holds up to ``burst``,
+    so short bursts are allowed while the long-run average stays at the limit.
+    """
+
+    limit: int
+    window: float = 1.0
+    algorithm: str = "token_bucket"
+    burst: int | None = None  # bucket size; None = limit
+    key: str = "client_ip"  # client_ip | header:<Name>
+    backend: str = "local"  # local (this process) | redis (shared by all gateway nodes)
+    on_error: str = "allow"  # redis down: allow (fail open) or deny (fail closed, 503)
+
+    @property
+    def capacity(self) -> int:
+        return self.burst if self.burst is not None else self.limit
+
+
+@dataclass(frozen=True, slots=True)
 class Upstream:
     name: str
     targets: tuple[Target, ...]
@@ -104,6 +125,12 @@ class Route:
     retries: RetryPolicy = RetryPolicy()
     auth: str | None = None  # name of a provider under the top-level "auth:" key
     cors: CorsPolicy | None = None
+    rate_limit: RateLimitPolicy | None = None
+
+    @property
+    def label(self) -> str:
+        """Stable identifier, e.g. for rate-limit keys: ``api.example.com/users``."""
+        return f"{self.host or '*'}{self.path_prefix}"
 
     @property
     def _prefix(self) -> str:

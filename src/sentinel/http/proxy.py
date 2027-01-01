@@ -26,6 +26,7 @@ from sentinel.http.limits import BodyCounter, BodyTooLargeError, check_declared_
 from sentinel.http.security import secure_response_headers
 from sentinel.http.stream import H11Stream
 from sentinel.pool import PoolTimeoutError
+from sentinel.ratelimit import LimiterUnavailableError, RateLimiter
 from sentinel.registry import TargetState, UpstreamRegistry
 from sentinel.resilience import backoff_delay
 from sentinel.routing import (
@@ -75,6 +76,7 @@ class _Plan:
     retry_safe: bool  # idempotent and bodyless: may be sent more than once
     identity: Identity | None = None  # set when the route requires auth
     cors: list[tuple[bytes, bytes]] | None = None  # None: route has no CORS policy
+    extra_headers: tuple[tuple[bytes, bytes], ...] = ()  # e.g. X-RateLimit-* for the client
     security_headers: bool = True
 
 
@@ -116,12 +118,21 @@ class HttpProxy:
         self._config = config or ConfigHolder(
             GatewayConfig.single(settings.upstream_host, settings.upstream_port)
         )
+        self._background: set[asyncio.Task[None]] = set()
         self._registry = UpstreamRegistry(settings)
         self._registry.sync(self._config.current)
         self._config.subscribe(self._registry.sync)
         self._auth = AuthRegistry()
         self._auth.sync(self._config.current.auth)
         self._config.subscribe(lambda config: self._auth.sync(config.auth))
+        self._limiter = RateLimiter(self._config.current.redis)
+        self._config.subscribe(self._on_config)
+
+    def _on_config(self, config: GatewayConfig) -> None:
+        for old in self._limiter.configure(config.redis):
+            task = asyncio.get_running_loop().create_task(old.aclose())
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
 
     @property
     def registry(self) -> UpstreamRegistry:
@@ -130,6 +141,7 @@ class HttpProxy:
     async def aclose(self) -> None:
         """Close pooled upstream connections (called by Server on shutdown)."""
         await self._registry.aclose()
+        await self._limiter.aclose()
 
     async def __call__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         s = self._s
@@ -222,22 +234,11 @@ class HttpProxy:
         """Validate and route. If the gateway answers the request itself (an error or
         a CORS preflight), return whether the connection may be reused."""
         client.error_headers = []
-        try:
-            check_declared_length(request.headers, self._s.max_body_bytes)
-            path = request_path(request.target)
-        except BodyTooLargeError as exc:
-            await self._reject(client, exc.status_code, str(exc))
-            return False
-        except BadTargetError as exc:
-            await self._reject(client, 400, str(exc))
-            return False
-
         config = self._config.current  # one snapshot for the whole request
-        host = normalize_host(next((v for n, v in request.headers if n == b"host"), None))
-        route = config.router.match(host, path)
-        if route is None:
-            await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
+        matched = await self._match(client, request, config)
+        if matched is None:
             return False
+        route, path = matched
         cors = None
         if route.cors is not None:
             if is_preflight(request.method, request.headers):
@@ -246,6 +247,9 @@ class HttpProxy:
                 return await self._preflight(client, route.cors, request)
             cors = actual_request(route.cors, request.headers)
             client.error_headers = cors
+        limited = await self._rate_limit(client, route, request, client_ip)
+        if limited is None:
+            return False
         upstream = config.upstreams[route.upstream]
         key = (
             _hash_key(upstream.hash_key, request, client_ip, path)
@@ -272,8 +276,59 @@ class HttpProxy:
             retry_safe=request.method in _IDEMPOTENT and not _has_body(request),
             identity=identity,
             cors=cors,
+            extra_headers=tuple(limited),
             security_headers=config.security_headers,
         )
+
+    async def _match(
+        self, client: H11Stream, request: h11.Request, config: GatewayConfig
+    ) -> tuple[Route, str] | None:
+        """Validate the request head and find its route; on failure answer the client."""
+        try:
+            check_declared_length(request.headers, self._s.max_body_bytes)
+            path = request_path(request.target)
+        except BodyTooLargeError as exc:
+            await self._reject(client, exc.status_code, str(exc))
+            return None
+        except BadTargetError as exc:
+            await self._reject(client, 400, str(exc))
+            return None
+        host = normalize_host(next((v for n, v in request.headers if n == b"host"), None))
+        route = config.router.match(host, path)
+        if route is None:
+            await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
+            return None
+        return route, path
+
+    async def _rate_limit(
+        self, client: H11Stream, route: Route, request: h11.Request, client_ip: str
+    ) -> list[tuple[bytes, bytes]] | None:
+        """Headers to add to the response, or None if the request was rejected.
+
+        Runs before auth: a flood of bad credentials is limited too, instead of
+        costing a signature check each.
+        """
+        policy = route.rate_limit
+        if policy is None:
+            return []
+        value = client_ip.encode()
+        if policy.key.startswith("header:"):
+            name = policy.key[7:].lower().encode()
+            # No header: fall back to the IP, so omitting it is no way around the limit.
+            value = next((v for n, v in request.headers if n == name), None) or value
+        try:
+            decision = await self._limiter.check(policy, route.label, value)
+        except LimiterUnavailableError as exc:
+            await self._reject(client, 503, f"rate limiter unavailable: {exc}")
+            return None
+        if decision is None:
+            return []
+        headers = decision.headers()
+        if not decision.allowed:
+            await self._reject(client, 429, f"rate limit for {route.label}", headers=headers)
+            return None
+        client.error_headers = [*client.error_headers, *headers]
+        return headers
 
     async def _preflight(self, client: H11Stream, policy: CorsPolicy, request: h11.Request) -> bool:
         if _has_body(request):
@@ -428,6 +483,7 @@ class HttpProxy:
             out = replace_cors_headers(out, plan.cors)
         if plan.security_headers:
             out = secure_response_headers(out)
+        out.extend(plan.extra_headers)
         return out
 
     async def _fail(
