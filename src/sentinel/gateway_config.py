@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import logging
 import re
 from collections.abc import Callable, Mapping
@@ -30,6 +31,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from sentinel.access import AccessRules
 from sentinel.auth.models import JWT_ALGORITHMS, ApiKeySettings, AuthSettings, JwtSettings
 from sentinel.balancer import BALANCERS
 from sentinel.config import parse_address
@@ -46,6 +48,7 @@ from sentinel.routing import (
     Target,
     Upstream,
 )
+from sentinel.waf import BUILTIN_IDS, WafRule, WafSettings
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +64,8 @@ class GatewayConfig:
     auth: Mapping[str, AuthSettings] = field(default_factory=dict)
     security_headers: bool = True
     redis: RedisSettings | None = None
+    access: AccessRules | None = None  # global IP rules, before routing
+    waf: WafSettings | None = None
     router: Router = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -159,7 +164,11 @@ def load_config(path: str | Path) -> GatewayConfig:
 
 def parse_config(raw: Any) -> GatewayConfig:
     doc = _mapping(raw, "config")
-    _no_unknown_keys(doc, {"upstreams", "routes", "auth", "security_headers", "redis"}, "config")
+    _no_unknown_keys(
+        doc,
+        {"upstreams", "routes", "auth", "security_headers", "redis", "access", "waf"},
+        "config",
+    )
     security_headers = doc.get("security_headers", True)
     if not isinstance(security_headers, bool):
         raise ConfigError("security_headers: must be true or false")
@@ -181,7 +190,79 @@ def parse_config(raw: Any) -> GatewayConfig:
     for i, route in enumerate(routes):
         if route.rate_limit and route.rate_limit.backend == "redis" and redis is None:
             raise ConfigError(f"routes[{i}].rate_limit: backend redis needs a top-level redis:")
-    return GatewayConfig(upstreams, routes, auth, security_headers, redis)
+    return GatewayConfig(
+        upstreams,
+        routes,
+        auth,
+        security_headers,
+        redis,
+        access=_parse_access(doc["access"], "access") if "access" in doc else None,
+        waf=_parse_waf(doc["waf"]) if "waf" in doc else None,
+    )
+
+
+def _parse_access(raw: Any, where: str) -> AccessRules:
+    spec = _mapping(raw, where)
+    _no_unknown_keys(spec, {"allow", "deny"}, where)
+    lists: dict[str, tuple[Any, ...]] = {}
+    for key in ("allow", "deny"):
+        entries = spec.get(key, [])
+        if not isinstance(entries, list):
+            raise ConfigError(f"{where}.{key}: must be a list of IPs or CIDRs")
+        nets = []
+        for i, entry in enumerate(entries):
+            try:
+                # strict: "10.0.0.1/8" is almost certainly a typo for 10.0.0.0/8
+                nets.append(ipaddress.ip_network(str(entry), strict=True))
+            except ValueError as exc:
+                raise ConfigError(f"{where}.{key}[{i}]: {exc}") from None
+        lists[key] = tuple(nets)
+    if not lists["allow"] and not lists["deny"]:
+        raise ConfigError(f"{where}: needs allow and/or deny")
+    return AccessRules(allow=lists["allow"], deny=lists["deny"])
+
+
+def _parse_waf(raw: Any) -> WafSettings:
+    spec = _mapping({} if raw is None else raw, "waf")
+    _no_unknown_keys(spec, {"mode", "max_uri_length", "disable", "rules"}, "waf")
+    values: dict[str, Any] = {}
+    if "mode" in spec:
+        if spec["mode"] not in ("block", "log"):
+            raise ConfigError("waf.mode: must be block or log")
+        values["mode"] = spec["mode"]
+    if "max_uri_length" in spec:
+        values["max_uri_length"] = _number(
+            spec["max_uri_length"], "waf.max_uri_length", integer=True, minimum=16
+        )
+    disable = spec.get("disable", [])
+    if not isinstance(disable, list) or not set(disable) <= BUILTIN_IDS:
+        raise ConfigError(f"waf.disable: ids from {sorted(BUILTIN_IDS)}")
+    values["disable"] = frozenset(disable)
+    values["rules"] = tuple(
+        _parse_waf_rule(entry, f"waf.rules[{i}]") for i, entry in enumerate(spec.get("rules") or [])
+    )
+    return WafSettings(**values)
+
+
+def _parse_waf_rule(entry: Any, where: str) -> WafRule:
+    rule = _mapping(entry, where)
+    _no_unknown_keys(rule, {"id", "target", "pattern", "description"}, where)
+    rule_id, target, pattern = rule.get("id"), rule.get("target"), rule.get("pattern")
+    if not isinstance(rule_id, str) or not rule_id or rule_id in BUILTIN_IDS:
+        raise ConfigError(f"{where}.id: a new, non-empty id")
+    header = isinstance(target, str) and target.startswith("header:")
+    if not isinstance(target, str) or (
+        target not in ("path", "query") and not (header and _HEADER_NAME.fullmatch(target[7:]))
+    ):
+        raise ConfigError(f"{where}.target: path, query or header:<Name>")
+    if not isinstance(pattern, str) or not pattern:
+        raise ConfigError(f"{where}.pattern: must be a non-empty regex")
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        raise ConfigError(f"{where}.pattern: {exc}") from None
+    # Inputs are matched lower-cased, header names too.
+    return WafRule(rule_id, target.lower(), compiled, str(rule.get("description", "")))
 
 
 def _parse_redis(raw: Any) -> RedisSettings:
@@ -486,6 +567,7 @@ def _parse_route(
             "cors",
             "rate_limit",
             "name",
+            "access",
         },
         where,
     )
@@ -532,6 +614,7 @@ def _parse_route(
         cors=_parse_cors(spec["cors"], f"{where}.cors") if "cors" in spec else None,
         rate_limit=rate_limit,
         name=name,
+        access=_parse_access(spec["access"], f"{where}.access") if "access" in spec else None,
     )
 
 

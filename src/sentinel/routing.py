@@ -7,6 +7,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from sentinel.access import AccessRules
+
 
 @dataclass(frozen=True, slots=True)
 class Target:
@@ -129,6 +131,7 @@ class Route:
     cors: CorsPolicy | None = None
     rate_limit: RateLimitPolicy | None = None
     name: str | None = None  # stable id (rate-limit keys, later metrics); default: host + path
+    access: AccessRules | None = None  # IP allow/deny for this route (after the global rules)
 
     @property
     def label(self) -> str:

@@ -11,6 +11,7 @@ from http import HTTPStatus
 
 import h11
 
+from sentinel.access import parse_ip, policy_ip
 from sentinel.auth import AuthError, AuthRegistry, Identity, with_identity
 from sentinel.breaker import Ticket
 from sentinel.config import Settings
@@ -38,6 +39,7 @@ from sentinel.routing import (
     normalize_host,
     request_path,
 )
+from sentinel.waf import inspect
 
 log = logging.getLogger(__name__)
 
@@ -258,7 +260,10 @@ class HttpProxy:
         a CORS preflight), return whether the connection may be reused."""
         client.error_headers = []
         config = self._config.current  # one snapshot for the whole request
-        matched = await self._match(client, request, config)
+        # The address IP rules and IP rate limits apply to (the peer, or behind a
+        # trusted proxy the address it reported). X-Forwarded-For still gets the peer.
+        rule_ip = policy_ip(client_ip, request.headers, self._s.trust_forwarded)
+        matched = await self._match(client, request, config, rule_ip)
         if matched is None:
             return False
         route, path = matched
@@ -271,7 +276,7 @@ class HttpProxy:
             cors = actual_request(route.cors, request.headers)
             client.error_headers = cors
         by_subject = route.rate_limit is not None and route.rate_limit.key == "subject"
-        limited = [] if by_subject else await self._rate_limit(client, route, request, client_ip)
+        limited = [] if by_subject else await self._rate_limit(client, route, request, rule_ip)
         if limited is None:
             return False
         upstream = config.upstreams[route.upstream]
@@ -310,27 +315,41 @@ class HttpProxy:
         )
 
     async def _match(
-        self, client: H11Stream, request: h11.Request, config: GatewayConfig
+        self, client: H11Stream, request: h11.Request, config: GatewayConfig, rule_ip: str
     ) -> tuple[Route, str] | None:
-        """Validate the request head and find its route; on failure answer the client."""
+        """Validate the request head, apply the filters and find the route.
+        On failure answer the client and return None."""
+        try:
+            return self._screen(request, config, rule_ip)
+        except _RejectError as exc:
+            await self._reject(client, exc.status, str(exc))
+            return None
+
+    def _screen(
+        self, request: h11.Request, config: GatewayConfig, rule_ip: str
+    ) -> tuple[Route, str]:
+        """Checks in order, cheapest and least specific first; raises _RejectError."""
         try:
             check_framing(request)
             check_declared_length(request.headers, self._s.max_body_bytes)
             path = request_path(request.target)
-        except AmbiguousFramingError as exc:
-            await self._reject(client, exc.status_code, str(exc))
-            return None
-        except BodyTooLargeError as exc:
-            await self._reject(client, exc.status_code, str(exc))
-            return None
+        except (AmbiguousFramingError, BodyTooLargeError) as exc:
+            raise _RejectError(exc.status_code, str(exc)) from None
         except BadTargetError as exc:
-            await self._reject(client, 400, str(exc))
-            return None
+            raise _RejectError(400, str(exc)) from None
+        address = parse_ip(rule_ip)
+        if config.access is not None and not config.access.permits(address):
+            raise _RejectError(403, f"{rule_ip} denied by global access rules")
+        if config.waf is not None:
+            verdict = inspect(config.waf, request.target, request.headers)
+            if verdict.status:
+                raise _RejectError(verdict.status, f"{verdict.detail} from {rule_ip}")
         host = normalize_host(next((v for n, v in request.headers if n == b"host"), None))
         route = config.router.match(host, path)
         if route is None:
-            await self._reject(client, 404, f"no route for host={host!r} path={path!r}")
-            return None
+            raise _RejectError(404, f"no route for host={host!r} path={path!r}")
+        if route.access is not None and not route.access.permits(address):
+            raise _RejectError(403, f"{rule_ip} denied for route {route.label}")
         return route, path
 
     async def _rate_limit(
